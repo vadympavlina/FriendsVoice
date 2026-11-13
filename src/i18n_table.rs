@@ -298,4 +298,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("Check again", "Перевірити знову", "Проверить снова"),
     ("Close", "Закрити", "Закрыть"),
     ("If Windows asks about the firewall, allow Friends Voice on both private and public networks.", "Якщо Windows запитає про брандмауер, дозвольте Friends Voice і в приватних, і в публічних мережах.", "Если Windows спросит про брандмауэр, разрешите Friends Voice и в частных, и в общедоступных сетях."),
+    ("{ip}: sent {sent}, received {received}", "{ip}: надіслано {sent}, отримано {received}", "{ip}: отправлено {sent}, получено {received}"),
+    ("Sending failed: {error}", "Не вдалося надіслати: {error}", "Не удалось отправить: {error}"),
 ];

@@ -11,6 +11,8 @@ pub(crate) struct Attempt {
     id: u64,
     name: String,
     since: Instant,
+    /// Addresses from the friend's code, to look up what was sent and received.
+    ips: Vec<std::net::IpAddr>,
 }
 
 #[derive(Default)]
@@ -83,7 +85,9 @@ impl FriendsApp {
         save_settings(&self.settings);
         self.direct.attempts.retain(|a| a.id != code.id);
         let name = if code.name.is_empty() { tr("Friend").to_string() } else { code.name.clone() };
-        self.direct.attempts.push(Attempt { id: code.id, name, since: Instant::now() });
+        let mut ips: Vec<std::net::IpAddr> = code.endpoints.iter().map(|e| e.ip()).collect();
+        ips.dedup();
+        self.direct.attempts.push(Attempt { id: code.id, name, since: Instant::now(), ips });
         self.direct.input.clear();
         self.direct.error = None;
     }
@@ -211,6 +215,17 @@ impl FriendsApp {
                         });
                         if !online && waited >= GIVE_UP_AFTER {
                             let symmetric = report.as_ref().is_some_and(|r| r.kind == NatKind::Symmetric);
+                            // What actually happened on the wire, so the cause is visible.
+                            if let Some(mesh) = &self.mesh {
+                                for ip in &attempt.ips {
+                                    let t = mesh.transport.traffic(*ip);
+                                    ui.label(mono(trf("{ip}: sent {sent}, received {received}",
+                                        &[("ip", ip), ("sent", &t.sent), ("received", &t.received)]), 12.0, TEXT2));
+                                }
+                                if let Some(error) = mesh.transport.last_send_error() {
+                                    ui.add(egui::Label::new(text(trf("Sending failed: {error}", &[("error", &error)]), 12.5, RED)).wrap());
+                                }
+                            }
                             let why = if symmetric {
                                 tr("Your router uses a different port for every connection, so a direct connection is not possible. Use Radmin VPN, or try from another network.")
                             } else {

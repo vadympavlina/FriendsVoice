@@ -11,14 +11,14 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// First byte of every packet that is not JSON chat/control traffic.
@@ -76,7 +76,26 @@ fn capacity(channel: Channel) -> usize {
     }
 }
 
+/// What went to and came back from one address; shown when a connection does not come up.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Traffic {
+    pub sent: u64,
+    pub received: u64,
+    pub last_received: Option<Instant>,
+}
+
+type TrafficMap = Arc<Mutex<HashMap<IpAddr, Traffic>>>;
+const MAX_TRACKED_ADDRESSES: usize = 128;
+
+fn note(map: &Mutex<HashMap<IpAddr, Traffic>>, ip: IpAddr, update: impl FnOnce(&mut Traffic)) {
+    if let Ok(mut map) = map.lock() {
+        if map.len() < MAX_TRACKED_ADDRESSES || map.contains_key(&ip) { update(map.entry(ip).or_default()); }
+    }
+}
+
 pub struct Transport {
+    traffic: TrafficMap,
+    last_send_error: Mutex<Option<String>>,
     socket: Arc<UdpSocket>,
     local_port: u16,
     subscribers: Arc<Mutex<HashMap<Channel, SyncSender<Datagram>>>>,
@@ -123,15 +142,17 @@ impl Transport {
         let socket = Arc::new(socket);
         let subscribers: Arc<Mutex<HashMap<Channel, SyncSender<Datagram>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
+        let traffic: TrafficMap = Arc::default();
 
         let worker = {
-            let (socket, subscribers, stop) =
-                (Arc::clone(&socket), Arc::clone(&subscribers), Arc::clone(&stop));
+            let (socket, subscribers, stop, traffic) =
+                (Arc::clone(&socket), Arc::clone(&subscribers), Arc::clone(&stop), Arc::clone(&traffic));
             thread::Builder::new().name("transport-receive".into()).spawn(move || {
                 let mut buffer = vec![0u8; 2048];
                 while !stop.load(Ordering::Relaxed) {
                     match socket.recv_from(&mut buffer) {
                         Ok((size, from)) => {
+                            note(&traffic, from.ip(), |t| { t.received += 1; t.last_received = Some(Instant::now()); });
                             let Some(channel) = classify(&buffer[..size]) else { continue; };
                             let sender = subscribers.lock().ok().and_then(|s| s.get(&channel).cloned());
                             if let Some(sender) = sender {
@@ -149,6 +170,7 @@ impl Transport {
             })?
         };
         Ok(Arc::new(Self {
+            traffic, last_send_error: Mutex::new(None),
             socket, local_port, subscribers, stop,
             worker: Mutex::new(Some(worker)),
             packets_out: AtomicU64::new(0),
@@ -167,7 +189,20 @@ impl Transport {
 
     pub fn send_to(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         self.packets_out.fetch_add(1, Ordering::Relaxed);
-        self.socket.send_to(data, to)
+        let result = self.socket.send_to(data, to);
+        match &result {
+            Ok(_) => note(&self.traffic, to.ip(), |t| t.sent += 1),
+            Err(error) => { if let Ok(mut last) = self.last_send_error.lock() { *last = Some(format!("{to}: {error}")); } }
+        }
+        result
+    }
+
+    pub fn traffic(&self, ip: IpAddr) -> Traffic {
+        self.traffic.lock().ok().and_then(|m| m.get(&ip).copied()).unwrap_or_default()
+    }
+
+    pub fn last_send_error(&self) -> Option<String> {
+        self.last_send_error.lock().ok().and_then(|e| e.clone())
     }
 }
 
@@ -253,5 +288,23 @@ mod tests {
         let first = Transport::bind(0).unwrap();
         let taken = Transport::bind(first.local_port());
         assert_eq!(taken.err().map(|e| e.kind()), Some(io::ErrorKind::AddrInUse));
+    }
+
+    #[test]
+    fn traffic_is_counted_per_address() {
+        let a = Transport::bind(0).unwrap();
+        let b = Transport::bind(0).unwrap();
+        let to_b: SocketAddr = format!("127.0.0.1:{}", b.local_port()).parse().unwrap();
+        let _mesh = b.subscribe(Channel::Mesh);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(a.traffic(ip).sent, 0);
+        a.send_to(br#"{"x":1}"#, to_b).unwrap();
+        a.send_to(br#"{"x":2}"#, to_b).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while b.traffic(ip).received < 2 && Instant::now() < until { thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(a.traffic(ip).sent, 2);
+        assert_eq!(b.traffic(ip).received, 2);
+        assert!(b.traffic(ip).last_received.is_some());
+        assert!(a.last_send_error().is_none());
     }
 }
