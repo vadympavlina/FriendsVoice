@@ -72,6 +72,11 @@ impl AddressPolicy {
         }
     }
 
+    /// A friend who proved their id from a new port (their router changed it).
+    pub fn trust_endpoint(&self, address: SocketAddr) {
+        if let Ok(mut set) = self.endpoints.lock() { set.insert(address); }
+    }
+
     /// A friend we already trust introduced another endpoint. Returns whether it is usable.
     pub fn accept_introduced(&self, address: SocketAddr) -> bool {
         let IpAddr::V4(ip) = address.ip() else { return false; };
@@ -80,10 +85,6 @@ impl AddressPolicy {
             if let Ok(mut set) = self.endpoints.lock() { set.insert(address); }
         }
         true
-    }
-
-    pub fn trusted_count(&self) -> usize {
-        self.endpoints.lock().map(|e| e.len()).unwrap_or(0)
     }
 }
 

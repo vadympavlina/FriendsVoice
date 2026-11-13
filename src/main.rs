@@ -8,6 +8,7 @@ mod i18n;
 mod stream;
 mod transport;
 mod policy;
+mod nat;
 mod screen;
 mod sounds;
 mod ui;
@@ -40,6 +41,8 @@ const MAX_CAMERA_INDEX: u32 = 15;
 struct Settings {
     nickname: String,
     known_ips: Vec<String>,
+    /// Invitation codes of friends connected over the internet, so they are found again after a restart.
+    friend_codes: Vec<String>,
     input_device: String,
     output_device: String,
     volume: f32,
@@ -68,6 +71,7 @@ impl Default for Settings {
         Self {
             nickname: "Friend".into(),
             known_ips: vec![],
+            friend_codes: vec![],
             input_device: String::new(),
             output_device: String::new(),
             volume: 1.0,
@@ -208,6 +212,7 @@ pub struct FriendsApp {
     voice_started_at: Option<Instant>,
     last_notice: Option<(String, Instant)>,
     add_friend_open: bool,
+    direct: ui::DirectState,
     /// While `Some`, the next key press becomes the Push-to-Talk key. Holds keys that were already down.
     ptt_capture: Option<HashSet<i32>>,
     camera_stall_reported: bool,
@@ -306,6 +311,7 @@ impl Default for FriendsApp {
             voice_started_at: None,
             last_notice: None,
             add_friend_open: false,
+            direct: ui::DirectState::default(),
             ptt_capture: None,
             camera_stall_reported: false,
             screen: None,
@@ -337,6 +343,7 @@ impl Default for FriendsApp {
             cameras_loading: Arc::new(AtomicBool::new(false)),
         };
         app.refresh_cameras();
+        app.apply_saved_codes();
         app
     }
 }
@@ -357,6 +364,8 @@ impl FriendsApp {
     }
 
     fn remember_ip(&mut self, address: SocketAddr) {
+        // Friends from the internet are remembered through their codes, not by address.
+        if parse_known_ip(&address.ip().to_string()).is_none() { return; }
         let ip = address.ip().to_string();
         if !self.settings.known_ips.contains(&ip) && self.settings.known_ips.len() < 32 {
             self.settings.known_ips.push(ip);
@@ -430,6 +439,7 @@ impl FriendsApp {
         match Mesh::start(self.settings.nickname.clone(), seeds) {
             Ok(mesh) => {
                 self.mesh = Some(mesh);
+                self.apply_saved_codes();
                 self.network_error = None;
                 self.notice(tr("Network started."));
             }

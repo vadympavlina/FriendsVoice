@@ -138,6 +138,8 @@ mod tests {
         ("sounds.rs", include_str!("sounds.rs")),
         ("ui/mod.rs", include_str!("ui/mod.rs")),
         ("ui/chat.rs", include_str!("ui/chat.rs")),
+        ("ui/connect.rs", include_str!("ui/connect.rs")),
+        ("nat.rs", include_str!("nat.rs")),
         ("ui/rail.rs", include_str!("ui/rail.rs")),
         ("ui/settings.rs", include_str!("ui/settings.rs")),
         ("ui/share.rs", include_str!("ui/share.rs")),

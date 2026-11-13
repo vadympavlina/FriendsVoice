@@ -10,7 +10,17 @@ A Discord-style voice chat for friends, with no server. A native Windows app wri
 3. Friends find each other automatically. If not, press “Add a friend by address” in the left panel and enter their `26.x.x.x` address.
 4. Click the “General” channel or the “Join voice” button.
 
-UDP ports are needed only inside the VPN: 45888 (discovery and chat), 45889 (voice), 45890 (JPEG camera), 45891 (H.264: HD camera and screen sharing). Never open them to the internet.
+Everything (chat, voice, camera, screen) uses a single UDP port, 45888.
+
+## Without a VPN (direct connection)
+Radmin is not required. In the left panel press **“Connect without VPN”**:
+1. The app checks your router and shows your short code (`FV-…`). No server is involved.
+2. Send your code to your friend in any messenger and paste their code into “Friend's code”. **Both of you must paste the other's code**: that is what opens both routers at the same moment (UDP hole punching).
+3. The friend appears in the list within a few seconds. Codes are remembered, so after a restart friends are found again.
+
+It works with most home routers (UPnP is tried automatically). It does **not** work when a router uses a different public port for every connection (symmetric NAT, common on mobile internet and some providers); the app says so plainly and Radmin VPN remains the way. There is no relay server, so media never passes through a third party.
+
+All traffic uses one UDP port, 45888. From the internet only friends whose code you pasted are accepted; everyone else is ignored. Codes contain your public IP address: share them only with friends.
 
 ## Languages
 English (default), Українська and Русский. Switch in Settings → Profile or on the start screen; the change is instant.

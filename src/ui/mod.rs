@@ -14,6 +14,7 @@ use egui_phosphor::regular as ph;
 use std::sync::Arc;
 
 mod chat;
+mod connect;
 mod rail;
 mod settings;
 mod share;
@@ -23,6 +24,7 @@ mod tiles;
 mod widgets;
 
 pub use theme::install_theme;
+pub(crate) use connect::DirectState;
 use theme::*;
 use tiles::*;
 use widgets::*;
@@ -74,6 +76,9 @@ impl FriendsApp {
             .show(ctx, |ui| self.stage(ui));
         if self.share_picker_open {
             self.share_picker(ctx);
+        }
+        if self.direct.open {
+            self.connect_window(ctx);
         }
     }
 

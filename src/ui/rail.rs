@@ -136,6 +136,9 @@ impl FriendsApp {
         if nav_row(ui, ph::USER_PLUS, tr("Add a friend by address"), self.add_friend_open, true, 0).clicked() {
             self.add_friend_open = !self.add_friend_open;
         }
+        if nav_row(ui, ph::GLOBE, tr("Connect without VPN"), self.direct.open, self.mesh.is_some(), 0).clicked() {
+            self.open_connect_window();
+        }
         if self.add_friend_open {
             ui.horizontal(|ui| {
                 ui.add_space(8.0);

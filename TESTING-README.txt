@@ -84,8 +84,14 @@ GENERAL CHECKLIST
  2. Join the voice channel, test mic, sound, Ctrl+M and F9.
  3. Theatre mode (Ctrl+E) with 1, 2, 3 and 5 people; unread chat badge.
  4. Friends can leave and rejoin without ending the call for others.
- 5. UDP 45888 (chat/discovery), 45889 (voice), 45890 (webcam) must be
-    reachable inside the trusted VPN only.
+ 5. One UDP port, 45888, carries chat, voice, webcam and screen share.
+ 6. WITHOUT VPN (two PCs in different homes, Radmin turned off): both press
+    "Connect without VPN", swap codes, BOTH paste the other's code. The friend
+    must appear within ~10 s; then test voice, camera and screen share.
+    Also test: same Wi-Fi (code carries the LAN address), a damaged code
+    (clear error), your own code (clear error), only one side pasting
+    (after 25 s: "no answer" with an explanation), a phone hotspot
+    (symmetric NAT: the app must say that a direct connection is unlikely).
 
 KNOWN LIMITS
  - Webcam is JPEG over UDP. Screen share is NOT implemented.

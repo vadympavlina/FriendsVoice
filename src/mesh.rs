@@ -247,6 +247,7 @@ impl Mesh {
                                 if !policy.exact(source) && !policy.id_expected(remote_id) {
                                     continue;
                                 }
+                                if !policy.exact(source) { policy.trust_endpoint(source); }
                                 let now = Instant::now();
                                 let new = !peers.contains_key(&source);
                                 if new && peers.len() >= MAX_NODES - 1 { continue; }
@@ -348,6 +349,12 @@ impl Mesh {
     }
 
     pub fn send_chat(&self, text: String) { let _ = self.commands.send(Command::Chat(text)); }
+    /// Trusts a friend's invitation code and starts sending packets to its addresses; the
+    /// friend does the same on their side, which is what opens both routers.
+    pub fn connect_code(&self, code: &crate::nat::InviteCode) {
+        self.policy.trust_code(code.id, &code.endpoints);
+        for endpoint in &code.endpoints { self.add_peer(*endpoint); }
+    }
     pub fn add_peer(&self, addr: SocketAddr) { let _ = self.commands.send(Command::AddPeer(addr)); }
     pub fn voice(&self, joined: bool) { let _ = self.commands.send(Command::Voice(joined)); }
     pub fn rename(&self, nickname: String) { let _ = self.commands.send(Command::Rename(nickname)); }
@@ -431,5 +438,26 @@ mod tests {
             }
         }
         assert!(got_chat, "remaining nodes should communicate without Bob");
+    }
+
+    #[test]
+    fn friends_find_each_other_through_invitation_codes_alone() {
+        // No seeds, no broadcast: the only thing linking the two is an exchanged code.
+        let a = Mesh::start_on("Alice".into(), vec![], 46511, false).unwrap();
+        let b = Mesh::start_on("Bob".into(), vec![], 46512, false).unwrap();
+        let code = |mesh: &Mesh, name: &str, port: u16| crate::nat::InviteCode {
+            id: mesh.id, name: name.into(), endpoints: vec![format!("127.0.0.1:{port}").parse().unwrap()],
+        };
+        let (from_a, from_b) = (code(&a, "Alice", 46511), code(&b, "Bob", 46512));
+        a.connect_code(&from_b);
+        b.connect_code(&from_a);
+        let until = Instant::now() + Duration::from_secs(6);
+        let mut seen = false;
+        while Instant::now() < until && !seen {
+            if let Ok(MeshEvent::Peers(peers)) = a.events.recv_timeout(Duration::from_millis(150)) {
+                seen = peers.iter().any(|p| p.id == b.id && p.name == "Bob");
+            }
+        }
+        assert!(seen, "Alice should see Bob after the codes were imported");
     }
 }

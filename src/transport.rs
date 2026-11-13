@@ -1,6 +1,6 @@
 //! One UDP socket for everything.
 //!
-//! Chat, voice, camera, H.264 video and NAT traversal all share a single socket (port
+//! Chat, voice, camera, H.264 video and NAT checks all share a single socket (port
 //! 45888). That matters behind a home router: a router gives every socket its own public
 //! port, so four sockets would need four separate "holes" per friend. With one socket
 //! there is exactly one hole, and one firewall rule.
@@ -27,7 +27,6 @@ pub mod magic {
     pub const VIDEO: u8 = 0xF6;
     pub const STREAM: u8 = 0xE7;
     pub const STREAM_REQUEST: u8 = 0xE8;
-    pub const PUNCH: u8 = 0xE9;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -83,7 +82,6 @@ pub struct Transport {
     subscribers: Arc<Mutex<HashMap<Channel, SyncSender<Datagram>>>>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    pub packets_in: Arc<AtomicU64>,
     pub packets_out: AtomicU64,
 }
 
@@ -125,17 +123,15 @@ impl Transport {
         let socket = Arc::new(socket);
         let subscribers: Arc<Mutex<HashMap<Channel, SyncSender<Datagram>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let packets_in = Arc::new(AtomicU64::new(0));
 
         let worker = {
-            let (socket, subscribers, stop, packets_in) =
-                (Arc::clone(&socket), Arc::clone(&subscribers), Arc::clone(&stop), Arc::clone(&packets_in));
+            let (socket, subscribers, stop) =
+                (Arc::clone(&socket), Arc::clone(&subscribers), Arc::clone(&stop));
             thread::Builder::new().name("transport-receive".into()).spawn(move || {
                 let mut buffer = vec![0u8; 2048];
                 while !stop.load(Ordering::Relaxed) {
                     match socket.recv_from(&mut buffer) {
                         Ok((size, from)) => {
-                            packets_in.fetch_add(1, Ordering::Relaxed);
                             let Some(channel) = classify(&buffer[..size]) else { continue; };
                             let sender = subscribers.lock().ok().and_then(|s| s.get(&channel).cloned());
                             if let Some(sender) = sender {
@@ -155,7 +151,7 @@ impl Transport {
         Ok(Arc::new(Self {
             socket, local_port, subscribers, stop,
             worker: Mutex::new(Some(worker)),
-            packets_in, packets_out: AtomicU64::new(0),
+            packets_out: AtomicU64::new(0),
         }))
     }
 
@@ -203,7 +199,7 @@ mod tests {
         assert_eq!(classify(&[magic::STREAM_REQUEST, 0]), Some(Channel::Stream));
         assert_eq!(classify(&stun_answer()), Some(Channel::Stun));
         // Nothing else is delivered: punch packets, empty data, STUN-looking noise.
-        assert_eq!(classify(&[magic::PUNCH, 1, 2]), None);
+        assert_eq!(classify(&[0x42, 1, 2]), None);
         assert_eq!(classify(&[]), None);
         assert_eq!(classify(&[0x01, 0x01, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
         assert_eq!(classify(&[0x42; 30]), None);
@@ -211,7 +207,7 @@ mod tests {
 
     #[test]
     fn media_magics_never_collide_with_each_other_or_with_json() {
-        let all = [b'{', magic::VOICE, magic::VIDEO, magic::STREAM, magic::STREAM_REQUEST, magic::PUNCH];
+        let all = [b'{', magic::VOICE, magic::VIDEO, magic::STREAM, magic::STREAM_REQUEST];
         for (i, a) in all.iter().enumerate() {
             assert!(*a > 0x01, "must not look like the start of a STUN message");
             for b in &all[i + 1..] { assert_ne!(a, b); }
@@ -228,7 +224,7 @@ mod tests {
         let stream = b.subscribe(Channel::Stream);
         a.send_to(br#"{"hello":1}"#, to_b).unwrap();
         a.send_to(&[magic::VOICE, 9, 9, 9], to_b).unwrap();
-        a.send_to(&[magic::PUNCH, 1], to_b).unwrap(); // dropped, nobody wants it
+        a.send_to(&[0x42, 1], to_b).unwrap(); // dropped, nobody wants it
         a.send_to(&[magic::STREAM, 5], to_b).unwrap();
         let timeout = Duration::from_secs(2);
         let got = mesh.recv_timeout(timeout).unwrap();
