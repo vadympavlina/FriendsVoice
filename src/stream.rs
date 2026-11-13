@@ -7,7 +7,7 @@
 //! lost packet per frame is repaired. When more is lost the viewer asks the
 //! sender for a fresh key frame instead of showing a smeared picture.
 use crate::i18n::{trf};
-use crate::protocol::STREAM_PORT;
+use crate::transport::{Channel, Datagram, Transport};
 use crate::video::{VideoEvent, VideoFrame};
 use fast_image_resize as fr;
 use openh264::{
@@ -18,7 +18,7 @@ use openh264::{
 };
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
@@ -258,8 +258,8 @@ impl StreamDecoder {
 }
 
 // ── Packets ────────────────────────────────────────────────────────────────
-const STREAM_MAGIC: u8 = 0xE7;
-const REQUEST_MAGIC: u8 = 0xE8;
+const STREAM_MAGIC: u8 = crate::transport::magic::STREAM;
+const REQUEST_MAGIC: u8 = crate::transport::magic::STREAM_REQUEST;
 const HEADER: usize = 27; // magic, kind, sender u64, session u64, seq u32, flags, part u16, total u16
 const CHUNK: usize = 1100;
 const MAX_PARTS: usize = 400;
@@ -397,7 +397,7 @@ impl Partial {
 
 struct Slot {
     session: u64,
-    addr: IpAddr,
+    addr: SocketAddr,
     last_done: Option<u32>,
     partial: Option<Partial>,
     need_key: bool,
@@ -411,7 +411,7 @@ pub struct CompleteFrame {
     pub data: Vec<u8>,
 }
 pub struct KeyRequest {
-    pub addr: IpAddr,
+    pub addr: SocketAddr,
     pub kind: StreamKind,
     pub session: u64,
 }
@@ -421,7 +421,7 @@ pub struct Reassembler {
     slots: HashMap<(u64, StreamKind), Slot>,
 }
 impl Reassembler {
-    pub fn push(&mut self, header: &PacketHeader, payload: &[u8], from: IpAddr, now: Instant) -> Option<CompleteFrame> {
+    pub fn push(&mut self, header: &PacketHeader, payload: &[u8], from: SocketAddr, now: Instant) -> Option<CompleteFrame> {
         let slot = self.slots.entry((header.sender, header.kind)).or_insert_with(|| Slot {
             session: header.session, addr: from, last_done: None, partial: None,
             need_key: true, last_request: None, last_seen: now,
@@ -494,31 +494,11 @@ impl Reassembler {
 }
 
 // ── Network hub ────────────────────────────────────────────────────────────
-fn bind_socket() -> Result<UdpSocket, String> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
-    // Key frames arrive as bursts of hundreds of packets: give the OS room for them.
-    let _ = socket.set_recv_buffer_size(8 << 20);
-    let _ = socket.set_send_buffer_size(4 << 20);
-    let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, STREAM_PORT));
-    socket.bind(&address.into()).map_err(|e| trf("could not open UDP port {port}: {error}", &[("port", &STREAM_PORT), ("error", &e)]))?;
-    let socket: UdpSocket = socket.into();
-    socket.set_read_timeout(Some(Duration::from_millis(50))).map_err(|e| e.to_string())?;
-    Ok(socket)
-}
-
-fn is_ignorable(error: &std::io::Error) -> bool {
-    matches!(error.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted)
-        || error.raw_os_error() == Some(10054)
-}
-
 /// Sends and receives H.264 streams on one UDP port.
 pub struct StreamHub {
-    socket: Arc<UdpSocket>,
+    transport: Arc<Transport>,
     local_id: u64,
-    targets: Arc<Mutex<Vec<Ipv4Addr>>>,
+    targets: Arc<Mutex<Vec<SocketAddr>>>,
     key_wanted: [Arc<AtomicBool>; 2],
     stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
@@ -527,8 +507,8 @@ pub struct StreamHub {
 }
 
 impl StreamHub {
-    pub fn start(local_id: u64, targets: Arc<Mutex<Vec<Ipv4Addr>>>, events: SyncSender<VideoEvent>) -> Result<Self, String> {
-        let socket = Arc::new(bind_socket()?);
+    pub fn start(local_id: u64, transport: Arc<Transport>, targets: Arc<Mutex<Vec<SocketAddr>>>, events: SyncSender<VideoEvent>) -> Result<Self, String> {
+        let incoming = transport.subscribe(Channel::Stream);
         let stop = Arc::new(AtomicBool::new(false));
         let key_wanted = [Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false))];
         let frames_received = Arc::new(AtomicU64::new(0));
@@ -575,19 +555,18 @@ impl StreamHub {
         };
 
         let network_worker = {
-            let socket = Arc::clone(&socket);
+            let transport = Arc::clone(&transport);
             let stop = Arc::clone(&stop);
             let targets = Arc::clone(&targets);
             let key_wanted = [Arc::clone(&key_wanted[0]), Arc::clone(&key_wanted[1])];
             thread::spawn(move || {
                 let mut reassembler = Reassembler::default();
-                let mut buffer = [0u8; 2048];
                 let mut last_key_grant = [Instant::now() - Duration::from_secs(1); 2];
                 while !stop.load(Ordering::Relaxed) {
-                    match socket.recv_from(&mut buffer) {
-                        Ok((size, source)) => {
-                            let IpAddr::V4(ip) = source.ip() else { continue; };
-                            if !targets.lock().map(|t| t.contains(&ip)).unwrap_or(false) { continue; }
+                    match incoming.recv_timeout(Duration::from_millis(50)) {
+                        Ok(Datagram { data: buffer, from: source }) => {
+                            let size = buffer.len();
+                            if !targets.lock().map(|t| t.iter().any(|a| a.ip() == source.ip())).unwrap_or(false) { continue; }
                             let now = Instant::now();
                             if let Some((kind, _requester, _session)) = parse_request(&buffer[..size]) {
                                 // At most one forced key frame per 400 ms keeps a flapping link from flooding.
@@ -597,7 +576,7 @@ impl StreamHub {
                                 }
                             } else if let Some((header, payload)) = parse_packet(&buffer[..size]) {
                                 if header.sender == local_id { continue; }
-                                if let Some(frame) = reassembler.push(&header, payload, source.ip(), now) {
+                                if let Some(frame) = reassembler.push(&header, payload, source, now) {
                                     let (sender, kind) = (frame.sender, frame.kind);
                                     if frame_tx.try_send(frame).is_err() {
                                         reassembler.mark_broken(sender, kind); // decoder is behind
@@ -605,22 +584,22 @@ impl StreamHub {
                                 }
                             }
                         }
-                        Err(error) if is_ignorable(&error) => {}
-                        Err(_) => thread::sleep(Duration::from_millis(50)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     let now = Instant::now();
                     while let Ok((sender, kind)) = broken_rx.try_recv() { reassembler.mark_broken(sender, kind); }
                     reassembler.expire(now);
                     for request in reassembler.key_requests(now) {
                         let packet = make_request(request.kind, local_id, request.session);
-                        let _ = socket.send_to(&packet, SocketAddr::new(request.addr, STREAM_PORT));
+                        let _ = transport.send_to(&packet, request.addr);
                     }
                 }
             })
         };
 
         Ok(Self {
-            socket, local_id, targets, key_wanted, stop,
+            transport, local_id, targets, key_wanted, stop,
             workers: vec![decode_worker, network_worker],
             frames_received,
             packets_sent: Arc::new(AtomicU64::new(0)),
@@ -638,12 +617,11 @@ impl StreamHub {
     /// Sends one frame to everyone in the call. Returns the number of bytes handed to the network.
     pub fn send(&self, kind: StreamKind, session: u64, seq: u32, key: bool, data: &[u8]) -> usize {
         let Some(packets) = make_packets(kind, self.local_id, session, seq, key, data) else { return 0; };
-        let ips = self.targets.lock().map(|t| t.clone()).unwrap_or_default();
+        let addresses = self.targets.lock().map(|t| t.clone()).unwrap_or_default();
         let mut bytes = 0;
-        for ip in ips {
-            let address = SocketAddr::V4(SocketAddrV4::new(ip, STREAM_PORT));
+        for address in addresses {
             for packet in &packets {
-                if self.socket.send_to(packet, address).is_ok() {
+                if self.transport.send_to(packet, address).is_ok() {
                     bytes += packet.len();
                     self.packets_sent.fetch_add(1, Ordering::Relaxed);
                 }
@@ -746,7 +724,7 @@ mod tests {
     }
 
     fn feed(reassembler: &mut Reassembler, packets: &[Vec<u8>], skip: &[usize]) -> Option<CompleteFrame> {
-        let ip: IpAddr = "26.0.0.2".parse().unwrap();
+        let ip: SocketAddr = "26.0.0.2:45888".parse().unwrap();
         let mut result = None;
         for (i, packet) in packets.iter().enumerate().rev() {
             if skip.contains(&i) { continue; }

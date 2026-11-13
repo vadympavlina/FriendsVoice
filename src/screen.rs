@@ -471,7 +471,6 @@ mod windows_impl {
 mod tests {
     use super::*;
     use crate::stream::{parse_packet, make_packets, Reassembler, StreamDecoder};
-    use std::net::IpAddr;
 
     fn desktop(width: usize, height: usize, t: usize) -> RawFrame {
         // Window-like content: flat background, a "text" block and a moving square.
@@ -566,7 +565,7 @@ mod tests {
         // The viewer side: packets with one lost packet per frame -> decode.
         let mut reassembler = Reassembler::default();
         let mut decoder = StreamDecoder::new().unwrap();
-        let ip: IpAddr = "26.1.1.1".parse().unwrap();
+        let ip: std::net::SocketAddr = "26.1.1.1:45888".parse().unwrap();
         let mut rgba = Vec::new();
         let mut shown = 0;
         for (seq, (key, data)) in frames.iter().enumerate() {

@@ -1,0 +1,145 @@
+//! Who may talk to us.
+//!
+//! Inside a VPN (Radmin, ZeroTier, Tailscale) or a home network every address is already
+//! trusted by the network itself. A direct connection over the internet is different: the
+//! port is reachable by anyone, so only friends whose invitation code we imported (and
+//! the friends they introduce to us) are accepted. Everyone else is ignored.
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Mutex,
+};
+
+/// Addresses that only exist inside private networks: Radmin VPN (26/8), loopback,
+/// home and office LANs, and the CGNAT range that Tailscale uses.
+pub fn is_private_network(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 26
+        || ip.is_loopback()
+        || o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+}
+
+/// A public address we could plausibly reach a friend on.
+pub fn is_public_unicast(ip: Ipv4Addr) -> bool {
+    !(ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback()
+        || ip.is_link_local() || is_private_network(ip) || ip.octets()[0] == 0)
+}
+
+#[derive(Default)]
+pub struct AddressPolicy {
+    /// Exact `ip:port` endpoints of friends (from codes or introduced by friends).
+    endpoints: Mutex<HashSet<SocketAddr>>,
+    /// Public IPs of friends whose code we imported: their port may differ from the code
+    /// when their router picks a new port per destination.
+    friend_ips: Mutex<HashSet<IpAddr>>,
+    /// Node ids written in imported codes. A packet from a trusted IP on an unknown port
+    /// is only accepted when it carries one of these ids.
+    friend_ids: Mutex<HashSet<u64>>,
+}
+
+impl AddressPolicy {
+    /// Private networks and exactly the endpoints we trust: no further checks needed.
+    pub fn exact(&self, address: SocketAddr) -> bool {
+        match address.ip() {
+            IpAddr::V4(ip) if is_private_network(ip) => true,
+            IpAddr::V4(_) => self.endpoints.lock().map(|e| e.contains(&address)).unwrap_or(false),
+            IpAddr::V6(_) => false,
+        }
+    }
+
+    /// May a packet from this address be looked at at all?
+    pub fn allowed(&self, address: SocketAddr) -> bool {
+        if address.port() == 0 { return false; }
+        self.exact(address) || self.friend_ips.lock().map(|ips| ips.contains(&address.ip())).unwrap_or(false)
+    }
+
+    /// Is this node id one that an imported code announced?
+    pub fn id_expected(&self, id: u64) -> bool {
+        self.friend_ids.lock().map(|ids| ids.contains(&id)).unwrap_or(false)
+    }
+
+    /// Trusts the endpoints from a friend's code.
+    pub fn trust_code(&self, id: u64, endpoints: &[SocketAddr]) {
+        if let Ok(mut ids) = self.friend_ids.lock() { ids.insert(id); }
+        for endpoint in endpoints {
+            if let Ok(mut set) = self.endpoints.lock() { set.insert(*endpoint); }
+            if let (IpAddr::V4(ip), Ok(mut ips)) = (endpoint.ip(), self.friend_ips.lock()) {
+                if is_public_unicast(ip) { ips.insert(endpoint.ip()); }
+            }
+        }
+    }
+
+    /// A friend we already trust introduced another endpoint. Returns whether it is usable.
+    pub fn accept_introduced(&self, address: SocketAddr) -> bool {
+        let IpAddr::V4(ip) = address.ip() else { return false; };
+        if address.port() == 0 || !(is_private_network(ip) || is_public_unicast(ip)) { return false; }
+        if !is_private_network(ip) {
+            if let Ok(mut set) = self.endpoints.lock() { set.insert(address); }
+        }
+        true
+    }
+
+    pub fn trusted_count(&self) -> usize {
+        self.endpoints.lock().map(|e| e.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(text: &str) -> SocketAddr { text.parse().unwrap() }
+
+    #[test]
+    fn private_networks_are_always_allowed_the_internet_is_not() {
+        let policy = AddressPolicy::default();
+        for ok in ["26.12.1.2:45888", "127.0.0.1:45888", "192.168.1.5:45888", "10.0.0.7:45888",
+                   "172.16.4.4:45888", "172.31.255.1:45888", "100.100.1.1:45888"] {
+            assert!(policy.allowed(addr(ok)), "{ok}");
+        }
+        for bad in ["8.8.8.8:45888", "172.15.0.1:45888", "172.32.0.1:45888", "100.63.0.1:45888", "1.2.3.4:45888"] {
+            assert!(!policy.allowed(addr(bad)), "{bad}");
+        }
+        assert!(!policy.allowed(addr("[::1]:45888")));
+        assert!(!policy.allowed(addr("26.1.1.1:0")), "port 0 is never valid");
+    }
+
+    #[test]
+    fn only_friends_from_an_imported_code_are_accepted_from_the_internet() {
+        let policy = AddressPolicy::default();
+        let friend = addr("203.0.113.7:51000");
+        assert!(!policy.allowed(friend));
+        policy.trust_code(42, &[friend, addr("192.168.0.10:45888")]);
+        assert!(policy.allowed(friend) && policy.exact(friend));
+        assert!(policy.id_expected(42) && !policy.id_expected(43));
+        // The same friend with a different port (a router that changes ports) is allowed
+        // through, but not "exact": the packet must prove its id.
+        let moved = addr("203.0.113.7:61234");
+        assert!(policy.allowed(moved) && !policy.exact(moved));
+        // A stranger stays out.
+        assert!(!policy.allowed(addr("198.51.100.9:51000")));
+    }
+
+    #[test]
+    fn friends_can_introduce_other_friends_but_only_to_usable_addresses() {
+        let policy = AddressPolicy::default();
+        assert!(policy.accept_introduced(addr("203.0.113.55:40000")));
+        assert!(policy.exact(addr("203.0.113.55:40000")));
+        assert!(policy.accept_introduced(addr("192.168.1.9:45888")));
+        for bad in ["0.0.0.0:45888", "255.255.255.255:45888", "224.0.0.1:45888", "169.254.1.1:45888", "203.0.113.5:0", "127.0.0.2:0"] {
+            assert!(!policy.accept_introduced(addr(bad)), "{bad}");
+        }
+        assert!(!policy.accept_introduced(addr("[2001:db8::1]:45888")));
+    }
+
+    #[test]
+    fn public_unicast_excludes_special_ranges() {
+        assert!(is_public_unicast("93.184.216.34".parse().unwrap()));
+        assert!(!is_public_unicast("192.168.0.1".parse().unwrap()));
+        assert!(!is_public_unicast("26.0.0.1".parse().unwrap()));
+        assert!(!is_public_unicast("0.1.2.3".parse().unwrap()));
+    }
+}

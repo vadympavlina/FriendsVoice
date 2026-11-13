@@ -6,6 +6,8 @@ mod video;
 mod diagnostics;
 mod i18n;
 mod stream;
+mod transport;
+mod policy;
 mod screen;
 mod sounds;
 mod ui;
@@ -465,6 +467,7 @@ impl FriendsApp {
         let Some(mesh) = &self.mesh else { return; };
         match VoiceSession::start(
             mesh.id,
+            Arc::clone(&mesh.transport),
             Arc::clone(&mesh.voice_targets),
             &self.settings.input_device,
             &self.settings.output_device,
@@ -486,7 +489,7 @@ impl FriendsApp {
                 let camera_was_on = self.video.as_ref().is_some_and(|v| v.enabled());
                 self.video = None;
                 match VideoSession::start(
-                    mesh.id, Arc::clone(&mesh.voice_targets),
+                    mesh.id, Arc::clone(&mesh.transport), Arc::clone(&mesh.voice_targets),
                     Arc::clone(&self.camera_index), Arc::clone(&self.video_quality),
                 ) {
                     Ok(mut video) => {
@@ -519,7 +522,7 @@ impl FriendsApp {
             Arc::new(Mutex::new(Vec::new()))
         };
         let id = mesh.id;
-        match VideoSession::start(id, targets,
+        match VideoSession::start(id, Arc::clone(&mesh.transport), targets,
             Arc::clone(&self.camera_index), Arc::clone(&self.video_quality)) {
             Ok(video) => { self.video = Some(video); true }
             Err(error) => {

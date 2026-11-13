@@ -1,11 +1,13 @@
-use crate::i18n::{trf};
+use crate::i18n::trf;
+use crate::policy::AddressPolicy;
 use crate::protocol::{MeshPacket, CONTROL_PORT, MAX_NODES, PROTOCOL_VERSION};
+use crate::transport::{Channel, Datagram, Transport};
 use get_if_addrs::{get_if_addrs, IfAddr};
 use rand::random;
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
-    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, Sender}, Arc, Mutex},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, Sender}, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -58,7 +60,12 @@ pub struct Mesh {
     pub local_radmin_ips: Vec<Ipv4Addr>,
     commands: Sender<Command>,
     pub events: Receiver<MeshEvent>,
-    pub voice_targets: Arc<Mutex<Vec<Ipv4Addr>>>,
+    /// Friends who are in the voice channel: where voice, camera and screen go.
+    pub voice_targets: Arc<Mutex<Vec<SocketAddr>>>,
+    /// The one UDP socket shared with voice, camera and screen sharing.
+    pub transport: Arc<Transport>,
+    /// Who may send us packets (private networks and friends from imported codes).
+    pub policy: Arc<AddressPolicy>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -66,13 +73,6 @@ impl Drop for Mesh {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Relaxed);
         let _ = self.commands.send(Command::Stop);
-    }
-}
-
-fn is_valid_address(address: SocketAddr) -> bool {
-    match address.ip() {
-        IpAddr::V4(ip) => ip.octets()[0] == 26 || ip.is_loopback(),
-        IpAddr::V6(_) => false,
     }
 }
 
@@ -106,30 +106,28 @@ fn serialize(packet: &MeshPacket) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_CONTROL_BYTES).then_some(bytes)
 }
 
-fn send(socket: &UdpSocket, packet: &MeshPacket, address: SocketAddr) {
-    if !is_valid_address(address) { return; }
+fn send(transport: &Transport, policy: &AddressPolicy, packet: &MeshPacket, address: SocketAddr) {
+    if !policy.allowed(address) { return; }
     if let Some(bytes) = serialize(packet) {
-        let _ = socket.send_to(&bytes, address);
+        let _ = transport.send_to(&bytes, address);
     }
 }
 
 fn refresh(
     peers: &HashMap<SocketAddr, ActivePeer>,
     events: &Sender<MeshEvent>,
-    voice_targets: &Arc<Mutex<Vec<Ipv4Addr>>>,
+    voice_targets: &Arc<Mutex<Vec<SocketAddr>>>,
 ) {
     let mut list = peers.values().map(|p| p.view.clone()).collect::<Vec<_>>();
     list.sort_by_key(|p| p.name.to_lowercase());
     // Only peers who have explicitly joined voice are valid UDP audio endpoints.
     // Sending packets to users not listening on AUDIO_PORT can trigger Windows
     // WSAECONNRESET (ICMP Port Unreachable) and cut off receive audio.
-    let mut ips = list.iter().filter(|p| p.voice && p.protocol == PROTOCOL_VERSION).filter_map(|p| match p.address.ip() {
-        IpAddr::V4(ip) => Some(ip),
-        _ => None,
-    }).collect::<Vec<_>>();
-    ips.sort_unstable();
-    ips.dedup();
-    if let Ok(mut shared) = voice_targets.lock() { *shared = ips; }
+    let mut addresses = list.iter().filter(|p| p.voice && p.protocol == PROTOCOL_VERSION)
+        .map(|p| p.address).collect::<Vec<_>>();
+    addresses.sort_unstable();
+    addresses.dedup();
+    if let Ok(mut shared) = voice_targets.lock() { *shared = addresses; }
     let _ = events.send(MeshEvent::Peers(list));
 }
 
@@ -166,10 +164,9 @@ impl Mesh {
 
     /// Custom ports make it possible to test multiple independent nodes on one PC.
     pub fn start_on(name: String, saved: Vec<SocketAddr>, port: u16, broadcast: bool) -> Result<Self, String> {
-        let socket = UdpSocket::bind(("0.0.0.0", port))
-            .map_err(|e| port_error(port, &e))?;
-        socket.set_broadcast(true).map_err(|e| e.to_string())?;
-        socket.set_read_timeout(Some(POLL_TIME)).map_err(|e| e.to_string())?;
+        let transport = Transport::bind(port).map_err(|e| port_error(port, &e))?;
+        let mesh_rx = transport.subscribe(Channel::Mesh);
+        let policy = Arc::new(AddressPolicy::default());
         let (ips, mut broadcast_targets) = radmin_interfaces();
         if !broadcast { broadcast_targets.clear(); }
         let id = random::<u64>().max(1);
@@ -179,17 +176,18 @@ impl Mesh {
         let targets_thread = Arc::clone(&targets);
         let stopped = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stopped);
+        let (transport_thread, policy_thread) = (Arc::clone(&transport), Arc::clone(&policy));
         thread::spawn(move || {
+            let (transport, policy) = (transport_thread, policy_thread);
             let mut peers: HashMap<SocketAddr, ActivePeer> = HashMap::new();
             let mut seeds: HashSet<SocketAddr> = saved.into_iter()
-                .filter(|a| is_valid_address(*a) && a.port() != 0).collect();
+                .filter(|a| policy.allowed(*a)).collect();
             let mut nickname = name;
             let mut in_voice = false;
             let mut last_hello = Instant::now() - HELLO_INTERVAL;
             let mut next_seq = 1u64;
             let mut pending: HashMap<(SocketAddr, u64), PendingChat> = HashMap::new();
             let mut chat_seen: HashSet<(u64,u64)> = HashSet::new();
-            let mut buf = [0u8; MAX_CONTROL_BYTES + 1];
             while !worker_stop.load(Ordering::Relaxed) {
                 // Process all UI commands without blocking the UDP receiver.
                 let mut flush_hello = false;
@@ -199,9 +197,9 @@ impl Mesh {
                         Command::Rename(new_name) => { nickname = new_name; flush_hello = true; }
                         Command::Voice(joined) => { in_voice = joined; flush_hello = true; }
                         Command::AddPeer(address) => {
-                            if is_valid_address(address) && address.port() != 0 {
+                            if policy.allowed(address) {
                                 seeds.insert(address);
-                                send(&socket, &MeshPacket::Hello { id, name: nickname.clone(), voice: in_voice, protocol: PROTOCOL_VERSION }, address);
+                                send(&transport, &policy, &MeshPacket::Hello { id, name: nickname.clone(), voice: in_voice, protocol: PROTOCOL_VERSION }, address);
                                 let _ = event_tx.send(MeshEvent::Notice(trf("Invitation sent to {address}", &[("address", &address.ip())])));
                             }
                         }
@@ -211,7 +209,7 @@ impl Mesh {
                             let packet = MeshPacket::Chat { id, seq: next_seq, name: nickname.clone(), text: text.clone() };
                             if let Some(bytes) = serialize(&packet) {
                                 for address in peers.keys().copied() {
-                                    let _ = socket.send_to(&bytes, address);
+                                    let _ = transport.send_to(&bytes, address);
                                     pending.insert((address, next_seq), PendingChat {
                                         to: address, bytes: bytes.clone(), last_sent: Instant::now(), retries: 0,
                                     });
@@ -231,17 +229,22 @@ impl Mesh {
                         .chain(seeds.iter().copied())
                         .chain(peers.keys().copied()).collect::<HashSet<_>>();
                     for address in destinations {
-                        send(&socket, &hello, address);
+                        send(&transport, &policy, &hello, address);
                     }
                     last_hello = Instant::now();
                 }
                 // A missing UDP broadcast is not fatal: saved contacts and gossip also discover nodes.
-                match socket.recv_from(&mut buf) {
-                    Ok((n, source)) if n <= MAX_CONTROL_BYTES && is_valid_address(source) => {
-                        let Ok(packet) = serde_json::from_slice::<MeshPacket>(&buf[..n]) else { continue; };
+                match mesh_rx.recv_timeout(POLL_TIME) {
+                    Ok(Datagram { data, from: source }) if data.len() <= MAX_CONTROL_BYTES && policy.allowed(source) => {
+                        let Ok(packet) = serde_json::from_slice::<MeshPacket>(&data) else { continue; };
                         match packet {
                             MeshPacket::Hello { id: remote_id, name, voice, protocol } => {
                                 if remote_id == id || !is_valid_name(&name) {
+                                    continue;
+                                }
+                                // From the internet only friends from an imported code get in; a
+                                // friend whose router changed the port must still prove its id.
+                                if !policy.exact(source) && !policy.id_expected(remote_id) {
                                     continue;
                                 }
                                 let now = Instant::now();
@@ -258,7 +261,7 @@ impl Mesh {
                                     let _ = event_tx.send(MeshEvent::LearnedAddress(source));
                                 }
                                 if new {
-                                    send(&socket, &MeshPacket::Hello {
+                                    send(&transport, &policy, &MeshPacket::Hello {
                                         id, name: nickname.clone(), voice: in_voice,
                                         protocol: PROTOCOL_VERSION,
                                     }, source);
@@ -269,16 +272,16 @@ impl Mesh {
                                 // Send known addresses so peers can form a full mesh independently.
                                 if new {
                                     let addresses = peers.keys().copied().filter(|a| *a != source).take(4).collect();
-                                    send(&socket, &MeshPacket::Peers { id, addresses }, source);
+                                    send(&transport, &policy, &MeshPacket::Peers { id, addresses }, source);
                                 }
                                 if changed { refresh(&peers, &event_tx, &targets_thread); }
                             }
                             MeshPacket::Peers { id: remote_id, addresses } => {
                                 if !peers.get(&source).is_some_and(|p| p.view.id == remote_id) { continue; }
                                 for address in addresses.into_iter().take(MAX_NODES) {
-                                    if !is_valid_address(address) || address == source || address.port() == 0 { continue; }
+                                    if address == source || !policy.accept_introduced(address) { continue; }
                                     if seeds.insert(address) {
-                                        send(&socket, &MeshPacket::Hello {
+                                        send(&transport, &policy, &MeshPacket::Hello {
                                             id, name: nickname.clone(), voice: in_voice,
                                             protocol: PROTOCOL_VERSION,
                                         }, address);
@@ -300,7 +303,7 @@ impl Mesh {
                                 let Some(peer) = peers.get_mut(&source) else { continue; };
                                 if peer.view.id != remote_id { continue; }
                                 peer.last_seen = Instant::now();
-                                send(&socket, &MeshPacket::Ack { id, seq }, source);
+                                send(&transport, &policy, &MeshPacket::Ack { id, seq }, source);
                                 if chat_seen.insert((remote_id, seq)) {
                                     if chat_seen.len() > 4096 { chat_seen.clear(); }
                                     let _ = event_tx.send(MeshEvent::Chat {
@@ -315,17 +318,8 @@ impl Mesh {
                             }
                         }
                     }
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock ||
-                        error.kind() == std::io::ErrorKind::TimedOut ||
-                        error.kind() == std::io::ErrorKind::Interrupted ||
-                        // Windows reports ICMP "port unreachable" from a friend who
-                        // just left as a reset on our own socket. It is harmless.
-                        error.kind() == std::io::ErrorKind::ConnectionReset => {}
-                    Err(error) => {
-                        let _ = event_tx.send(MeshEvent::Notice(format!("UDP: {error}")));
-                        thread::sleep(Duration::from_millis(250));
-                    }
+                    Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
                 let now = Instant::now();
                 let old_len = peers.len();
@@ -336,7 +330,7 @@ impl Mesh {
                 pending.retain(|(address, _), delivery| {
                     if !peers.contains_key(address) || delivery.retries >= 10 { return false; }
                     if delivery.last_sent.elapsed() >= Duration::from_millis(350) {
-                        let _ = socket.send_to(&delivery.bytes, delivery.to);
+                        let _ = transport.send_to(&delivery.bytes, delivery.to);
                         delivery.retries += 1;
                         delivery.last_sent = Instant::now();
                     }
@@ -344,12 +338,12 @@ impl Mesh {
                 });
             }
             for address in peers.keys().copied() {
-                send(&socket, &MeshPacket::Goodbye { id }, address);
+                send(&transport, &policy, &MeshPacket::Goodbye { id }, address);
             }
         });
         Ok(Self {
             id, local_radmin_ips: ips, commands: tx, events: event_rx, voice_targets: targets,
-            stopped,
+            transport, policy, stopped,
         })
     }
 
@@ -394,20 +388,13 @@ mod tests {
         let (tx, _) = mpsc::channel();
         let targets = Arc::new(Mutex::new(Vec::new()));
         refresh(&nodes, &tx, &targets);
-        assert_eq!(*targets.lock().unwrap(), vec!["26.10.20.30".parse::<Ipv4Addr>().unwrap()]);
+        assert_eq!(*targets.lock().unwrap(), vec![active]);
         nodes.get_mut(&inactive).unwrap().view.voice = true;
         refresh(&nodes, &tx, &targets);
         assert_eq!(targets.lock().unwrap().len(), 2);
         nodes.get_mut(&active).unwrap().view.voice = false;
         refresh(&nodes, &tx, &targets);
-        assert_eq!(*targets.lock().unwrap(), vec!["26.10.20.31".parse::<Ipv4Addr>().unwrap()]);
-    }
-
-    #[test]
-    fn addr_rule() {
-        assert!(is_valid_address("26.12.1.2:45888".parse().unwrap()));
-        assert!(is_valid_address("127.0.0.1:45888".parse().unwrap()));
-        assert!(!is_valid_address("8.8.8.8:45888".parse().unwrap()));
+        assert_eq!(*targets.lock().unwrap(), vec![inactive]);
     }
 
     #[test]

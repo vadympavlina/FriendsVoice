@@ -2,7 +2,7 @@
 //! Camera is ON ONLY when explicitly enabled by the user. JPEG uses low resolution
 //! and a strict bandwidth cap; this is a beta transport, not a low-latency H.264 stack.
 use crate::i18n::{tr, trf};
-use crate::protocol::VIDEO_PORT;
+use crate::transport::{Channel, Datagram, Transport};
 use crate::stream::{fit_size, I420, Scaler, StreamEncoder, StreamHub, StreamKind};
 use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ExtendedColorType, ImageFormat, RgbImage};
 use nokhwa::{
@@ -14,7 +14,7 @@ use nokhwa::{
 use std::{
     borrow::Cow,
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
@@ -47,7 +47,7 @@ const MAX_JPEG_BYTES: usize = 72_000;
 const CHUNK: usize = 960;
 const HEADER: usize = 23; // marker + sender u64 + camera session u64 + seq u32 + indexes
 const MAX_CHUNKS: usize = 80;
-const MAGIC: u8 = 0xF6; // v0.8, requires same version on all peers
+const MAGIC: u8 = crate::transport::magic::VIDEO;
 
 #[derive(Debug)]
 pub struct VideoFrame {
@@ -318,7 +318,8 @@ fn webcam_loop(
     active: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     id: u64,
-    targets: Arc<Mutex<Vec<Ipv4Addr>>>,
+    targets: Arc<Mutex<Vec<SocketAddr>>>,
+    transport: Arc<Transport>,
     events: SyncSender<VideoEvent>,
     frames_sent: Arc<AtomicU64>,
     camera_index: u32,
@@ -339,14 +340,6 @@ fn webcam_loop(
         *info = trf("{format} {width}×{height}, {fps} fps", &[("format", &format.format()),
             ("width", &format.resolution().width()), ("height", &format.resolution().height()), ("fps", &format.frame_rate())]);
     }
-    let socket = match UdpSocket::bind(("0.0.0.0", 0)) {
-        Ok(socket) => socket,
-        Err(error) => {
-            let _ = events.try_send(VideoEvent::Error(trf("Camera send port: {error}", &[("error", &error)])));
-            let _ = camera.stop_stream();
-            return;
-        }
-    };
     let mut seq = 0u32;
     let video_session_id = rand::random::<u64>().max(1);
     let mut last_sent: Option<Vec<u8>> = None;
@@ -492,10 +485,9 @@ fn webcam_loop(
                     .encode(small.as_raw(), width, height, ExtendedColorType::Rgb8);
                 if encoded.is_err() || compressed.len() > MAX_JPEG_BYTES { continue; }
                 if let Some(chunks) = make_fragments(id, video_session_id, seq, &compressed) {
-                    for ip in &ips {
-                        let addr = SocketAddr::V4(SocketAddrV4::new(*ip, VIDEO_PORT));
+                    for addr in &ips {
                         for part in &chunks {
-                            let _ = socket.send_to(part, addr);
+                            let _ = transport.send_to(part, *addr);
                         }
                     }
                     last_sent = Some(small.as_raw().clone());
@@ -532,7 +524,8 @@ pub struct VideoSession {
     events_tx: SyncSender<VideoEvent>,
     events_rx: Receiver<VideoEvent>,
     local_id: u64,
-    targets: Arc<Mutex<Vec<Ipv4Addr>>>,
+    targets: Arc<Mutex<Vec<SocketAddr>>>,
+    transport: Arc<Transport>,
     camera_index: Arc<AtomicU32>,
     quality: Arc<AtomicU32>,
     pub frames_sent: Arc<AtomicU64>,
@@ -540,14 +533,11 @@ pub struct VideoSession {
     pub frames_recovered: Arc<AtomicU64>,
 }
 impl VideoSession {
-    pub fn start(id: u64, peers: Arc<Mutex<Vec<Ipv4Addr>>>,
+    pub fn start(id: u64, transport: Arc<Transport>, peers: Arc<Mutex<Vec<SocketAddr>>>,
         camera_index: Arc<AtomicU32>, quality: Arc<AtomicU32>) -> Result<Self, String> {
-        let rx_socket = UdpSocket::bind(("0.0.0.0", VIDEO_PORT))
-            .map_err(|e| trf("Could not open the camera UDP port {port}: {error}", &[("port", &VIDEO_PORT), ("error", &e)]))?;
-        rx_socket.set_read_timeout(Some(Duration::from_millis(100)))
-            .map_err(|e| e.to_string())?;
+        let rx = transport.subscribe(Channel::Video);
         let (events_tx, events_rx) = mpsc::sync_channel(12);
-        let hub = Arc::new(StreamHub::start(id, Arc::clone(&peers), events_tx.clone())?);
+        let hub = Arc::new(StreamHub::start(id, Arc::clone(&transport), Arc::clone(&peers), events_tx.clone())?);
         let recv_stop = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&recv_stop);
         let decode_stop = Arc::clone(&recv_stop);
@@ -577,16 +567,14 @@ impl VideoSession {
             }
         });
         let worker = thread::spawn(move || {
-            let mut packets = [0u8; 1500];
             let mut partial: HashMap<IpAddr, Assembly> = HashMap::new();
             let mut completed: HashMap<IpAddr, (u64, u64, u32, Instant)> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
-                match rx_socket.recv_from(&mut packets) {
-                    Ok((size, source)) => {
-                        let IpAddr::V4(ip) = source.ip() else { continue; };
-                        if !valid_peers.lock().map(|p| p.contains(&ip)).unwrap_or(false) { continue; }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Datagram { data: packets, from: source }) => {
+                        if !valid_peers.lock().map(|p| p.iter().any(|a| a.ip() == source.ip())).unwrap_or(false) { continue; }
                         let Some((id, session_id, seq, part, total, payload)) =
-                            parse_fragment(&packets[..size]) else { continue; };
+                            parse_fragment(&packets) else { continue; };
                         // The camera session changes on re-enable; a stream restart
                         // is accepted immediately rather than waiting for a two-second expiry.
                         if let Some((previous_id, previous_session, previous_seq, time)) = completed.get(&source.ip()) {
@@ -611,13 +599,8 @@ impl VideoSession {
                             let _ = jpeg_tx.try_send((id, jpeg, was_recovered));
                         }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut
-                        || error.kind() == std::io::ErrorKind::WouldBlock
-                        || error.raw_os_error() == Some(10054) => {}
-                    Err(error) => {
-                        eprintln!("Video UDP: {error}");
-                        thread::sleep(Duration::from_millis(70));
-                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 partial.retain(|_,a|a.updated.elapsed() < Duration::from_millis(800));
                 completed.retain(|_, (_,_,_,time)| time.elapsed() < Duration::from_secs(2));
@@ -633,7 +616,7 @@ impl VideoSession {
             webcam_worker: None,
             recv_worker: Some(worker),
             decode_worker: Some(decode_worker),
-            events_tx, events_rx, local_id: id, targets: peers,
+            events_tx, events_rx, local_id: id, targets: peers, transport,
             camera_index, quality,
             frames_sent: Arc::new(AtomicU64::new(0)),
             frames_received,
@@ -667,6 +650,7 @@ impl VideoSession {
         let tx = self.events_tx.clone();
         let id = self.local_id;
         let peers = Arc::clone(&self.targets);
+        let transport = Arc::clone(&self.transport);
         let count = Arc::clone(&self.frames_sent);
         let camera_index = self.camera_index.load(Ordering::Relaxed);
         let quality = Arc::clone(&self.quality);
@@ -676,7 +660,7 @@ impl VideoSession {
         let previous = self.webcam_worker.take();
         self.webcam_worker = Some(thread::spawn(move || {
             if let Some(previous) = previous { let _ = previous.join(); }
-            webcam_loop(Arc::clone(&stop), live, id, peers, tx, count, camera_index, quality, diagnostics, hub);
+            webcam_loop(Arc::clone(&stop), live, id, peers, transport, tx, count, camera_index, quality, diagnostics, hub);
             stop.store(false, Ordering::Relaxed);
         }));
     }

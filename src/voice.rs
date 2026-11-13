@@ -1,5 +1,5 @@
 use crate::i18n::{tr, trf};
-use crate::protocol::AUDIO_PORT;
+use crate::transport::{Channel, Datagram, Transport};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     SampleFormat, SampleRate, Stream, StreamConfig,
@@ -7,7 +7,7 @@ use cpal::{
 use opus::{Application, Channels, Decoder, Encoder};
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
@@ -92,17 +92,17 @@ const FRAME_SIZE: usize = 960; // 20 ms at 48 kHz
 // Never let a temporary WASAPI stall build up half a second of stale speech.
 const MAX_AUDIO_QUEUE: usize = 6 * FRAME_SIZE;
 const MAX_CAPTURE_QUEUE: usize = 6 * FRAME_SIZE;
-const AUDIO_HEADER_BYTES: usize = 20; // 64-bit peer id + 64-bit call id + 32-bit sequence
+const AUDIO_HEADER_BYTES: usize = 21; // magic byte + 64-bit peer id + 64-bit call id + 32-bit sequence
 /// Circular sequence comparison; reordered and duplicate UDP packets must not re-decode Opus.
 fn sequence_is_newer(candidate: u32, previous: u32) -> bool {
     let distance = candidate.wrapping_sub(previous);
     distance != 0 && distance < (1u32 << 31)
 }
 fn parse_audio_packet(packet: &[u8]) -> Option<(u64, u64, u32, &[u8])> {
-    if packet.len() <= AUDIO_HEADER_BYTES { return None; }
-    let user_id = u64::from_be_bytes(packet[0..8].try_into().ok()?);
-    let session_id = u64::from_be_bytes(packet[8..16].try_into().ok()?);
-    let seq = u32::from_be_bytes(packet[16..20].try_into().ok()?);
+    if packet.len() <= AUDIO_HEADER_BYTES || packet[0] != crate::transport::magic::VOICE { return None; }
+    let user_id = u64::from_be_bytes(packet[1..9].try_into().ok()?);
+    let session_id = u64::from_be_bytes(packet[9..17].try_into().ok()?);
+    let seq = u32::from_be_bytes(packet[17..21].try_into().ok()?);
     Some((user_id, session_id, seq, &packet[AUDIO_HEADER_BYTES..]))
 }
 struct OpusStream {
@@ -177,14 +177,6 @@ impl Drop for VoiceSession {
         if let Some(handle) = self.send_worker.take() { let _ = handle.join(); }
         if let Some(handle) = self.receive_worker.take() { let _ = handle.join(); }
     }
-}
-
-fn recoverable_udp_receive_error(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.kind() == std::io::ErrorKind::TimedOut
-        || error.kind() == std::io::ErrorKind::Interrupted
-        // Windows reports ICMP Port Unreachable following UDP send as 10054.
-        || error.raw_os_error() == Some(10054)
 }
 
 pub fn list_input_devices() -> Vec<String> {
@@ -327,7 +319,8 @@ impl VoiceSession {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
         my_id: u64,
-        peers: Arc<Mutex<Vec<Ipv4Addr>>>,
+        transport: Arc<Transport>,
+        peers: Arc<Mutex<Vec<SocketAddr>>>,
         input_name: &str,
         output_name: &str,
         mic_enabled: Arc<AtomicBool>,
@@ -338,11 +331,7 @@ impl VoiceSession {
         deafened: Arc<AtomicBool>,
         volume: Arc<AtomicU32>,
     ) -> Result<Self, String> {
-        let socket = UdpSocket::bind(("0.0.0.0", AUDIO_PORT))
-            .map_err(|e| trf("Could not open the voice UDP port {port}: {error}", &[("port", &AUDIO_PORT), ("error", &e)]))?;
-        socket.set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(|e| e.to_string())?;
-        let receiver = socket.try_clone().map_err(|e| e.to_string())?;
+        let receiver = transport.subscribe(Channel::Voice);
 
         let host = cpal::default_host();
         let input = if input_name.is_empty() {
@@ -498,15 +487,15 @@ impl VoiceSession {
                 if !should_transmit { continue; }
                 if let Ok(n) = encoder.encode_float(&pcm, &mut payload) {
                     let mut packet = Vec::with_capacity(AUDIO_HEADER_BYTES + n);
+                    packet.push(crate::transport::magic::VOICE);
                     packet.extend_from_slice(&my_id.to_be_bytes());
                     packet.extend_from_slice(&stream_id.to_be_bytes());
                     packet.extend_from_slice(&sequence.to_be_bytes());
                     packet.extend_from_slice(&payload[..n]);
                     sequence = sequence.wrapping_add(1);
                     let destinations = send_peers.lock().map(|p| p.clone()).unwrap_or_default();
-                    for ip in destinations {
-                        let addr = SocketAddr::V4(SocketAddrV4::new(ip, AUDIO_PORT));
-                        if socket.send_to(&packet, addr).is_ok() {
+                    for addr in destinations {
+                        if transport.send_to(&packet, addr).is_ok() {
                             sent_count.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -517,7 +506,7 @@ impl VoiceSession {
         let recv_peers = Arc::clone(&peers);
         let stop_recv = Arc::clone(&stop);
         let receive_count = Arc::clone(&packets_received);
-        let error_count = Arc::clone(&udp_errors);
+        
         let speaking_ref = Arc::clone(&active_speakers);
         let dropped_counter = Arc::clone(&duplicate_packets);
         let concealed_counter = Arc::clone(&concealed_frames);
@@ -525,19 +514,13 @@ impl VoiceSession {
             let mut decoders: HashMap<u64, OpusStream> = HashMap::new();
             let mut last_audio: HashMap<u64, Instant> = HashMap::new();
             let mut last_cleanup = Instant::now();
-            let mut input = [0u8; 1500];
             let mut decoded = [0f32; 5760];
             while !stop_recv.load(Ordering::Relaxed) {
-                match receiver.recv_from(&mut input) {
-                    Ok((n, addr)) if n > AUDIO_HEADER_BYTES && addr.port() == AUDIO_PORT && {
-                        match addr.ip() {
-                            IpAddr::V4(ip) => recv_peers.lock()
-                                .map(|known| known.contains(&ip)).unwrap_or(false),
-                            _ => false,
-                        }
-                    } => {
+                match receiver.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Datagram { data: input, from: addr }) if input.len() > AUDIO_HEADER_BYTES
+                        && recv_peers.lock().map(|known| known.iter().any(|a| a.ip() == addr.ip())).unwrap_or(false) => {
                         let Some((id, session_id, seq, compressed)) =
-                            parse_audio_packet(&input[..n]) else { continue };
+                            parse_audio_packet(&input) else { continue };
                         if id == my_id { continue; }
                         let session_changed = !decoders.get(&id)
                             .is_some_and(|d| d.session_id == session_id);
@@ -592,18 +575,8 @@ impl VoiceSession {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) if recoverable_udp_receive_error(&e) => {
-                        if e.raw_os_error() == Some(10054) {
-                            error_count.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Err(e) => {
-                        error_count.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("Friends Voice UDP receive error (retrying): {e}");
-                        // Do not permanently kill audio reception after a transient network
-                        // failure. This is especially important during Radmin VPN changes.
-                        thread::sleep(Duration::from_millis(80));
-                    },
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 // A user who disappears should not leave an Opus decoder and jitter buffer
                 // in memory for the rest of a long-running room session.
@@ -661,6 +634,7 @@ mod tests {
     #[test]
     fn voice_packet_header_and_ordering() {
         let mut packet = Vec::new();
+        packet.push(crate::transport::magic::VOICE);
         packet.extend_from_slice(&5u64.to_be_bytes());
         packet.extend_from_slice(&42u64.to_be_bytes());
         packet.extend_from_slice(&u32::MAX.to_be_bytes());
@@ -709,12 +683,6 @@ mod tests {
         assert!(!allowed_to_transmit(false, false, true));
         assert!(!allowed_to_transmit(true, true, false));
         assert!(allowed_to_transmit(true, true, true));
-    }
-
-    #[test]
-    fn windows_udp_icmp_reset_is_recoverable() {
-        let error = std::io::Error::from_raw_os_error(10054);
-        assert!(recoverable_udp_receive_error(&error));
     }
 
     #[test]
