@@ -28,8 +28,9 @@ pub fn is_public_unicast(ip: Ipv4Addr) -> bool {
         || ip.is_link_local() || is_private_network(ip) || ip.octets()[0] == 0)
 }
 
-#[derive(Default)]
 pub struct AddressPolicy {
+    /// Private networks are trusted by default. Tests switch this off to behave like the internet.
+    lan_trusted: bool,
     /// Exact `ip:port` endpoints of friends (from codes or introduced by friends).
     endpoints: Mutex<HashSet<SocketAddr>>,
     /// Public IPs of friends whose code we imported: their port may differ from the code
@@ -40,11 +41,21 @@ pub struct AddressPolicy {
     friend_ids: Mutex<HashSet<u64>>,
 }
 
+impl Default for AddressPolicy {
+    fn default() -> Self {
+        Self { lan_trusted: true, endpoints: Default::default(), friend_ips: Default::default(), friend_ids: Default::default() }
+    }
+}
+
 impl AddressPolicy {
+    /// Treats every address like an internet address: only explicitly trusted ones pass.
+    #[cfg(test)]
+    pub fn internet_only() -> Self { Self { lan_trusted: false, ..Self::default() } }
+
     /// Private networks and exactly the endpoints we trust: no further checks needed.
     pub fn exact(&self, address: SocketAddr) -> bool {
         match address.ip() {
-            IpAddr::V4(ip) if is_private_network(ip) => true,
+            IpAddr::V4(ip) if self.lan_trusted && is_private_network(ip) => true,
             IpAddr::V4(_) => self.endpoints.lock().map(|e| e.contains(&address)).unwrap_or(false),
             IpAddr::V6(_) => false,
         }
@@ -81,7 +92,7 @@ impl AddressPolicy {
     pub fn accept_introduced(&self, address: SocketAddr) -> bool {
         let IpAddr::V4(ip) = address.ip() else { return false; };
         if address.port() == 0 || !(is_private_network(ip) || is_public_unicast(ip)) { return false; }
-        if !is_private_network(ip) {
+        if !(self.lan_trusted && is_private_network(ip)) {
             if let Ok(mut set) = self.endpoints.lock() { set.insert(address); }
         }
         true

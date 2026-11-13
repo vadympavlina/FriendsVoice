@@ -344,6 +344,16 @@ fn forward_port(port: u16) -> Result<Ipv4Addr, String> {
     tag_value(&answer, "NewExternalIPAddress").and_then(|ip| ip.parse().ok()).ok_or_else(|| "no public address".to_string())
 }
 
+/// Keeps the router's mapping for our port alive and fresh: without traffic a router forgets
+/// it after ~30 s, and the next one may get a different public port.
+pub fn keep_mapping_alive(transport: &Transport) {
+    let mut transaction = [0u8; 12];
+    for byte in &mut transaction { *byte = rand::random(); }
+    if let Some(address) = STUN_SERVERS[0].to_socket_addrs().ok().and_then(|mut a| a.find(|a| a.is_ipv4())) {
+        let _ = transport.send_to(&stun_request(&transaction), address);
+    }
+}
+
 /// Everything we can learn about our connection to the internet. Takes a few seconds.
 pub fn inspect(transport: &Transport) -> NetworkReport {
     let (public, kind) = probe_stun(transport);

@@ -22,6 +22,8 @@ pub(crate) struct DirectState {
     error: Option<String>,
     attempts: Vec<Attempt>,
     copied_at: Option<Instant>,
+    checked_at: Option<Instant>,
+    last_keepalive: Option<Instant>,
 }
 
 fn code_error(error: CodeError) -> String {
@@ -44,6 +46,7 @@ impl FriendsApp {
     fn start_inspection(&mut self) {
         let Some(mesh) = &self.mesh else { return; };
         if self.direct.checking.swap(true, Ordering::Relaxed) { return; }
+        self.direct.checked_at = Some(Instant::now());
         let transport = Arc::clone(&mesh.transport);
         let (report, checking) = (Arc::clone(&self.direct.report), Arc::clone(&self.direct.checking));
         if let Ok(mut shared) = report.lock() { *shared = None; }
@@ -91,10 +94,19 @@ impl FriendsApp {
         save_settings(&self.settings);
     }
 
+    /// Called every frame: a light STUN packet every 20 s keeps our public port stable.
+    pub(crate) fn keep_direct_alive(&mut self) {
+        let Some(mesh) = &self.mesh else { return; };
+        if self.direct.last_keepalive.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) { return; }
+        self.direct.last_keepalive = Some(Instant::now());
+        nat::keep_mapping_alive(&mesh.transport);
+    }
+
     pub(super) fn open_connect_window(&mut self) {
         self.direct.open = true;
-        let known = self.direct.report.lock().map(|r| r.is_some()).unwrap_or(false);
-        if !known { self.start_inspection(); }
+        // A code made long ago may carry a port the router has since replaced.
+        let fresh = self.direct.checked_at.is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+        if !fresh { self.start_inspection(); }
     }
 
     pub(super) fn connect_window(&mut self, ctx: &egui::Context) {
@@ -119,7 +131,9 @@ impl FriendsApp {
                 ui.add_space(2.0);
                 Self::hint(ui, tr("No server and no account: you and your friend exchange short codes in any messenger. Both of you must paste the other's code."));
 
-                ui.add_space(14.0);
+                ui.add_space(6.0);
+                Self::hint(ui, tr("If Windows asks about the firewall, allow Friends Voice on both private and public networks."));
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if checking {
                         ui.add(egui::Spinner::new().size(14.0));

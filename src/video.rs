@@ -14,7 +14,7 @@ use nokhwa::{
 use std::{
     borrow::Cow,
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
@@ -567,8 +567,8 @@ impl VideoSession {
             }
         });
         let worker = thread::spawn(move || {
-            let mut partial: HashMap<IpAddr, Assembly> = HashMap::new();
-            let mut completed: HashMap<IpAddr, (u64, u64, u32, Instant)> = HashMap::new();
+            let mut partial: HashMap<SocketAddr, Assembly> = HashMap::new();
+            let mut completed: HashMap<SocketAddr, (u64, u64, u32, Instant)> = HashMap::new();
             while !stop.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(Datagram { data: packets, from: source }) => {
@@ -577,12 +577,12 @@ impl VideoSession {
                             parse_fragment(&packets) else { continue; };
                         // The camera session changes on re-enable; a stream restart
                         // is accepted immediately rather than waiting for a two-second expiry.
-                        if let Some((previous_id, previous_session, previous_seq, time)) = completed.get(&source.ip()) {
+                        if let Some((previous_id, previous_session, previous_seq, time)) = completed.get(&source) {
                             if *previous_id == id && *previous_session == session_id
                                 && time.elapsed() < Duration::from_secs(2)
                                 && !seq_newer(seq, *previous_seq) { continue; }
                         }
-                        let entry = partial.entry(source.ip())
+                        let entry = partial.entry(source)
                             .or_insert_with(|| Assembly::new(session_id, seq, total));
                         if entry.session_id != session_id || entry.seq != seq || entry.parts.len() != total {
                             if entry.session_id == session_id
@@ -592,8 +592,8 @@ impl VideoSession {
                         }
                         if let Some(jpeg) = entry.insert(part, payload) {
                             let was_recovered = entry.recovered;
-                            partial.remove(&source.ip());
-                            completed.insert(source.ip(), (id, session_id, seq, Instant::now()));
+                            partial.remove(&source);
+                            completed.insert(source, (id, session_id, seq, Instant::now()));
                             // Bounded queue: drop excess video frames under overload,
                             // never pause voice or fill the system UDP receive buffer.
                             let _ = jpeg_tx.try_send((id, jpeg, was_recovered));

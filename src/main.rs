@@ -828,6 +828,8 @@ impl eframe::App for FriendsApp {
         }
         self.attention_wanted = false;
         self.poll_events();
+        self.keep_direct_alive();
+        ctx.request_repaint_after(Duration::from_secs(5));
         self.stop_orphan_preview();
         self.poll_ptt_capture();
         self.warn_if_camera_stalled();

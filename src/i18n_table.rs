@@ -297,4 +297,5 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("Check that your friend pasted YOUR code too and that Friends Voice is running on their computer. Some routers and mobile internet do not allow direct connections; then use Radmin VPN.", "Перевірте, що друг також вставив ВАШ код і що Friends Voice запущено на його комп'ютері. Деякі роутери та мобільний інтернет не дозволяють прямих з'єднань; тоді скористайтеся Radmin VPN.", "Проверьте, что друг тоже вставил ВАШ код и что Friends Voice запущен на его компьютере. Некоторые роутеры и мобильный интернет не разрешают прямых соединений; тогда воспользуйтесь Radmin VPN."),
     ("Check again", "Перевірити знову", "Проверить снова"),
     ("Close", "Закрити", "Закрыть"),
+    ("If Windows asks about the firewall, allow Friends Voice on both private and public networks.", "Якщо Windows запитає про брандмауер, дозвольте Friends Voice і в приватних, і в публічних мережах.", "Если Windows спросит про брандмауэр, разрешите Friends Voice и в частных, и в общедоступных сетях."),
 ];

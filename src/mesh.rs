@@ -14,6 +14,7 @@ use std::{
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(9);
 const HELLO_INTERVAL: Duration = Duration::from_secs(2);
+const GOSSIP_INTERVAL: Duration = Duration::from_secs(3);
 const POLL_TIME: Duration = Duration::from_millis(120);
 const MAX_CONTROL_BYTES: usize = 4096;
 
@@ -164,9 +165,13 @@ impl Mesh {
 
     /// Custom ports make it possible to test multiple independent nodes on one PC.
     pub fn start_on(name: String, saved: Vec<SocketAddr>, port: u16, broadcast: bool) -> Result<Self, String> {
+        Self::start_with_policy(name, saved, port, broadcast, AddressPolicy::default())
+    }
+
+    fn start_with_policy(name: String, saved: Vec<SocketAddr>, port: u16, broadcast: bool, policy: AddressPolicy) -> Result<Self, String> {
         let transport = Transport::bind(port).map_err(|e| port_error(port, &e))?;
         let mesh_rx = transport.subscribe(Channel::Mesh);
-        let policy = Arc::new(AddressPolicy::default());
+        let policy = Arc::new(policy);
         let (ips, mut broadcast_targets) = radmin_interfaces();
         if !broadcast { broadcast_targets.clear(); }
         let id = random::<u64>().max(1);
@@ -185,6 +190,7 @@ impl Mesh {
             let mut nickname = name;
             let mut in_voice = false;
             let mut last_hello = Instant::now() - HELLO_INTERVAL;
+            let mut last_gossip = Instant::now();
             let mut next_seq = 1u64;
             let mut pending: HashMap<(SocketAddr, u64), PendingChat> = HashMap::new();
             let mut chat_seen: HashSet<(u64,u64)> = HashSet::new();
@@ -233,6 +239,16 @@ impl Mesh {
                     }
                     last_hello = Instant::now();
                 }
+                // Friends introduce each other again and again: a friend who joined later, or
+                // whose first introduction was lost, is still found. Both sides then send
+                // packets to each other at the same time, which opens both routers.
+                if last_gossip.elapsed() >= GOSSIP_INTERVAL && peers.len() > 1 {
+                    for target in peers.keys().copied() {
+                        let addresses: Vec<SocketAddr> = peers.keys().copied().filter(|a| *a != target).take(4).collect();
+                        send(&transport, &policy, &MeshPacket::Peers { id, addresses }, target);
+                    }
+                    last_gossip = Instant::now();
+                }
                 // A missing UDP broadcast is not fatal: saved contacts and gossip also discover nodes.
                 match mesh_rx.recv_timeout(POLL_TIME) {
                     Ok(Datagram { data, from: source }) if data.len() <= MAX_CONTROL_BYTES && policy.allowed(source) => {
@@ -272,6 +288,7 @@ impl Mesh {
                                 }
                                 // Send known addresses so peers can form a full mesh independently.
                                 if new {
+                                    last_gossip = Instant::now() - GOSSIP_INTERVAL; // introduce the newcomer to everyone now
                                     let addresses = peers.keys().copied().filter(|a| *a != source).take(4).collect();
                                     send(&transport, &policy, &MeshPacket::Peers { id, addresses }, source);
                                 }
@@ -459,5 +476,31 @@ mod tests {
             }
         }
         assert!(seen, "Alice should see Bob after the codes were imported");
+    }
+
+    #[test]
+    fn three_friends_who_only_know_one_hub_find_each_other() {
+        // Behave like the internet: nothing is trusted unless a code or a friend said so.
+        // Alice is the hub: Bob and Carol each pasted only Alice's code, and she pasted theirs.
+        let mk = |name: &str, port| Mesh::start_with_policy(name.into(), vec![], port, false, AddressPolicy::internet_only()).unwrap();
+        let (a, b, c) = (mk("Alice", 46521), mk("Bob", 46522), mk("Carol", 46523));
+        let code = |mesh: &Mesh, name: &str, port: u16| crate::nat::InviteCode {
+            id: mesh.id, name: name.into(), endpoints: vec![format!("127.0.0.1:{port}").parse().unwrap()],
+        };
+        let (ca, cb, cc) = (code(&a, "Alice", 46521), code(&b, "Bob", 46522), code(&c, "Carol", 46523));
+        a.connect_code(&cb); a.connect_code(&cc);
+        b.connect_code(&ca);
+        c.connect_code(&ca);
+        let knows = |mesh: &Mesh, other: u64| {
+            let until = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < until {
+                if let Ok(MeshEvent::Peers(peers)) = mesh.events.recv_timeout(Duration::from_millis(150)) {
+                    if peers.iter().any(|p| p.id == other) { return true; }
+                }
+            }
+            false
+        };
+        assert!(knows(&b, c.id), "Bob must learn about Carol from Alice");
+        assert!(knows(&c, b.id), "Carol must learn about Bob from Alice");
     }
 }
