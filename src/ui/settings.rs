@@ -391,12 +391,12 @@ impl FriendsApp {
         Self::hint(ui, tr("This is how your friends see you. The name changes when you press Enter or click outside the field."));
 
         Self::group(ui, tr("Saved friends"));
-        Self::hint(ui, trf("Friend addresses saved on this computer: {count}. They help friends connect faster and are never sent anywhere.",
-            &[("count", &self.settings.known_ips.len())]));
-        if !self.settings.known_ips.is_empty() && quiet_button(ui, tr("Forget saved addresses")) {
-            self.settings.known_ips.clear();
+        Self::hint(ui, trf("Friend codes saved on this computer: {count}. They help friends connect again after a restart and are never sent anywhere.",
+            &[("count", &self.settings.friend_codes.len())]));
+        if !self.settings.friend_codes.is_empty() && quiet_button(ui, tr("Forget saved friends")) {
+            self.settings.friend_codes.clear();
             save_settings(&self.settings);
-            self.notice(tr("Saved friend addresses deleted."));
+            self.notice(tr("Saved friends deleted."));
         }
     }
 
@@ -456,9 +456,9 @@ impl FriendsApp {
             });
         });
         Self::group(ui, tr("What is this"));
-        Self::hint(ui, tr("Private voice rooms for 2–5 friends in a shared Radmin VPN network. Voice, camera and chat go directly between computers, with no server. When one person leaves, the others keep talking."));
+        Self::hint(ui, tr("Private voice rooms for 2–5 friends. Voice, camera, screen sharing and chat go directly between computers over the internet, with no server. When one person leaves, the others keep talking."));
         Self::group(ui, tr("Security"));
-        Self::hint(ui, tr("Communication is protected only by the private VPN network. There is no end-to-end encryption or identity check for friends. Do not expose UDP ports 45888–45891 to the internet."));
+        Self::hint(ui, tr("Only friends whose code you pasted can reach you; everyone else is ignored. There is no end-to-end encryption, so share codes only with friends. Everything uses the single UDP port 45888."));
         Self::group(ui, tr("Help us fix problems"));
         Self::hint(ui, tr("If the app misbehaves or closes by itself, copy the report and send it together with a description. Crashes are also written to a log file."));
         ui.add_space(4.0);
@@ -480,7 +480,7 @@ impl FriendsApp {
 impl FriendsApp {
     /// A short report for bug reports: versions, devices and the state of the network.
     pub(super) fn diagnostic_report(&self) -> String {
-        let ips = self.mesh.as_ref().map(|m| m.local_radmin_ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))
+        let ips = self.mesh.as_ref().map(|m| m.local_ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
         let cameras = self.cameras.lock().map(|c| c.iter().map(|(i, n)| format!("{i}: {n}")).collect::<Vec<_>>().join("; ")).unwrap_or_default();
         format!(

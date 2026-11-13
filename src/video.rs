@@ -1,4 +1,4 @@
-//! Lightweight native Windows webcam video for small, trusted Radmin VPN rooms.
+//! Lightweight native Windows webcam video for small rooms of friends.
 //! Camera is ON ONLY when explicitly enabled by the user. JPEG uses low resolution
 //! and a strict bandwidth cap; this is a beta transport, not a low-latency H.264 stack.
 use crate::i18n::{tr, trf};

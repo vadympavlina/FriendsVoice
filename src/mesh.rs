@@ -32,7 +32,6 @@ pub enum MeshEvent {
     Peers(Vec<PeerView>),
     Chat { name: String, text: String },
     Notice(String),
-    LearnedAddress(SocketAddr),
 }
 
 enum Command {
@@ -58,7 +57,7 @@ struct PendingChat {
 
 pub struct Mesh {
     pub id: u64,
-    pub local_radmin_ips: Vec<Ipv4Addr>,
+    pub local_ips: Vec<Ipv4Addr>,
     commands: Sender<Command>,
     pub events: Receiver<MeshEvent>,
     /// Friends who are in the voice channel: where voice, camera and screen go.
@@ -77,14 +76,15 @@ impl Drop for Mesh {
     }
 }
 
-pub fn radmin_interfaces() -> (Vec<Ipv4Addr>, Vec<SocketAddr>) {
+/// Private IPv4 addresses of this computer and where to broadcast on each of those networks,
+/// so friends on the same Wi-Fi or cable network are found without exchanging codes.
+pub fn lan_interfaces() -> (Vec<Ipv4Addr>, Vec<SocketAddr>) {
     let mut addresses = Vec::new();
     let mut broadcasts = Vec::new();
     if let Ok(interfaces) = get_if_addrs() {
         for interface in interfaces {
             if let IfAddr::V4(v4) = interface.addr {
-                // Radmin VPN assigns virtual IPv4 addresses in 26.0.0.0/8.
-                if v4.ip.octets()[0] != 26 { continue; }
+                if v4.ip.is_loopback() || !crate::policy::is_private_network(v4.ip) { continue; }
                 addresses.push(v4.ip);
                 let broadcast = v4.broadcast.unwrap_or_else(|| {
                     let ip = u32::from(v4.ip);
@@ -159,8 +159,8 @@ fn port_error(port: u16, error: &std::io::Error) -> String {
 }
 
 impl Mesh {
-    pub fn start(name: String, saved: Vec<SocketAddr>) -> Result<Self, String> {
-        Self::start_on(name, saved, CONTROL_PORT, true)
+    pub fn start(name: String) -> Result<Self, String> {
+        Self::start_on(name, vec![], CONTROL_PORT, true)
     }
 
     /// Custom ports make it possible to test multiple independent nodes on one PC.
@@ -172,7 +172,7 @@ impl Mesh {
         let transport = Transport::bind(port).map_err(|e| port_error(port, &e))?;
         let mesh_rx = transport.subscribe(Channel::Mesh);
         let policy = Arc::new(policy);
-        let (ips, mut broadcast_targets) = radmin_interfaces();
+        let (ips, mut broadcast_targets) = lan_interfaces();
         if !broadcast { broadcast_targets.clear(); }
         let id = random::<u64>().max(1);
         let (tx, rx) = mpsc::channel();
@@ -274,9 +274,7 @@ impl Mesh {
                                     view: PeerView { id: remote_id, name: name.clone(), address: source, voice, protocol },
                                     last_seen: now,
                                 });
-                                if seeds.insert(source) {
-                                    let _ = event_tx.send(MeshEvent::LearnedAddress(source));
-                                }
+                                seeds.insert(source);
                                 if new {
                                     send(&transport, &policy, &MeshPacket::Hello {
                                         id, name: nickname.clone(), voice: in_voice,
@@ -360,7 +358,7 @@ impl Mesh {
             }
         });
         Ok(Self {
-            id, local_radmin_ips: ips, commands: tx, events: event_rx, voice_targets: targets,
+            id, local_ips: ips, commands: tx, events: event_rx, voice_targets: targets,
             transport, policy, stopped,
         })
     }

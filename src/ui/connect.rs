@@ -1,6 +1,6 @@
-//! "Connect without VPN": invitation codes and the state of the direct connection.
+//! "Connect a friend": invitation codes and the state of the direct connection.
 use super::*;
-use crate::nat::{self, CodeError, InviteCode, NatKind, NetworkReport};
+use crate::nat::{self, CodeError, InviteCode, NetworkReport};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How long we wait for a friend before saying plainly that it did not work.
@@ -45,7 +45,7 @@ impl FriendsApp {
         }
     }
 
-    fn start_inspection(&mut self) {
+    pub(crate) fn start_inspection(&mut self) {
         let Some(mesh) = &self.mesh else { return; };
         if self.direct.checking.swap(true, Ordering::Relaxed) { return; }
         self.direct.checked_at = Some(Instant::now());
@@ -98,6 +98,12 @@ impl FriendsApp {
         save_settings(&self.settings);
     }
 
+    /// What the network check found: (still checking, kind of router).
+    pub(super) fn direct_status(&self) -> (bool, NatKind) {
+        let kind = self.direct.report.lock().ok().and_then(|r| r.as_ref().map(|r| r.kind)).unwrap_or_default();
+        (self.direct.checking.load(Ordering::Relaxed), kind)
+    }
+
     /// Called every frame: a light STUN packet every 20 s keeps our public port stable.
     pub(crate) fn keep_direct_alive(&mut self) {
         let Some(mesh) = &self.mesh else { return; };
@@ -131,7 +137,7 @@ impl FriendsApp {
                 .inner_margin(Margin::same(22.0))
                 .shadow(egui::Shadow { offset: Vec2::new(0.0, 12.0), blur: 32.0, spread: 0.0, color: Color32::from_black_alpha(140) }))
             .show(ctx, |ui| {
-                ui.label(strong(tr("Connect without VPN"), 19.0, TEXT));
+                ui.label(strong(tr("Connect a friend"), 19.0, TEXT));
                 ui.add_space(2.0);
                 Self::hint(ui, tr("No server and no account: you and your friend exchange short codes in any messenger. Both of you must paste the other's code."));
 
@@ -146,7 +152,7 @@ impl FriendsApp {
                         let (color, message) = match report.kind {
                             NatKind::Friendly => (GREEN, tr("Your router allows direct connections.")),
                             NatKind::Unknown => (TEXT2, tr("Only one check server answered. A direct connection may still work.")),
-                            NatKind::Symmetric => (WARN, tr("Your router uses a different port for every connection (symmetric NAT). A direct connection will probably fail; Radmin VPN will still work.")),
+                            NatKind::Symmetric => (WARN, tr("Your router uses a different port for every connection (symmetric NAT). A direct connection will probably fail. Try another network, for example a different Wi-Fi.")),
                             NatKind::Offline => (RED, tr("Could not reach the internet to check. Check your connection and try again.")),
                         };
                         ui.add(egui::Label::new(text(message, 13.0, color)).wrap());
@@ -227,9 +233,9 @@ impl FriendsApp {
                                 }
                             }
                             let why = if symmetric {
-                                tr("Your router uses a different port for every connection, so a direct connection is not possible. Use Radmin VPN, or try from another network.")
+                                tr("Your router uses a different port for every connection, so a direct connection is not possible from this network. Try another network, for example a different Wi-Fi or a wired connection.")
                             } else {
-                                tr("Check that your friend pasted YOUR code too and that Friends Voice is running on their computer. Some routers and mobile internet do not allow direct connections; then use Radmin VPN.")
+                                tr("Check that your friend pasted YOUR code too and that Friends Voice is running on their computer. Some routers and mobile internet do not allow direct connections; try another network.")
                             };
                             ui.add(egui::Label::new(text(why, 12.5, TEXT3)).wrap());
                             ui.add_space(4.0);

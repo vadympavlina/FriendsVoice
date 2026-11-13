@@ -10,6 +10,7 @@ use eframe::egui::{
     Rounding, Sense, Stroke, Ui, Vec2,
 };
 use crate::screen;
+use crate::nat::NatKind;
 use egui_phosphor::regular as ph;
 use std::sync::Arc;
 

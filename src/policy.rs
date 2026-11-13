@@ -1,7 +1,7 @@
 //! Who may talk to us.
 //!
-//! Inside a VPN (Radmin, ZeroTier, Tailscale) or a home network every address is already
-//! trusted by the network itself. A direct connection over the internet is different: the
+//! Inside a home network every address is already trusted by the network itself. A direct
+//! connection over the internet is different: the
 //! port is reachable by anyone, so only friends whose invitation code we imported (and
 //! the friends they introduce to us) are accepted. Everyone else is ignored.
 use std::{
@@ -10,12 +10,11 @@ use std::{
     sync::Mutex,
 };
 
-/// Addresses that only exist inside private networks: Radmin VPN (26/8), loopback,
-/// home and office LANs, and the CGNAT range that Tailscale uses.
+/// Addresses that only exist inside private networks: loopback, home and office LANs,
+/// and the shared range (100.64/10) used by carriers and some VPNs.
 pub fn is_private_network(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    o[0] == 26
-        || ip.is_loopback()
+    ip.is_loopback()
         || o[0] == 10
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 168)
@@ -108,7 +107,7 @@ mod tests {
     #[test]
     fn private_networks_are_always_allowed_the_internet_is_not() {
         let policy = AddressPolicy::default();
-        for ok in ["26.12.1.2:45888", "127.0.0.1:45888", "192.168.1.5:45888", "10.0.0.7:45888",
+        for ok in ["127.0.0.1:45888", "192.168.1.5:45888", "10.0.0.7:45888",
                    "172.16.4.4:45888", "172.31.255.1:45888", "100.100.1.1:45888"] {
             assert!(policy.allowed(addr(ok)), "{ok}");
         }
@@ -151,7 +150,6 @@ mod tests {
     fn public_unicast_excludes_special_ranges() {
         assert!(is_public_unicast("93.184.216.34".parse().unwrap()));
         assert!(!is_public_unicast("192.168.0.1".parse().unwrap()));
-        assert!(!is_public_unicast("26.0.0.1".parse().unwrap()));
         assert!(!is_public_unicast("0.1.2.3".parse().unwrap()));
     }
 }

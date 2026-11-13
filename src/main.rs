@@ -16,12 +16,11 @@ mod branding;
 
 use eframe::egui::{self, Color32};
 use mesh::{Mesh, MeshEvent, PeerView};
-use protocol::{CONTROL_PORT, PROTOCOL_VERSION};
+use protocol::PROTOCOL_VERSION;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
     sync::{atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering}, Arc, Mutex},
     time::{Duration, Instant},
@@ -40,7 +39,6 @@ const MAX_CAMERA_INDEX: u32 = 15;
 #[serde(default)]
 struct Settings {
     nickname: String,
-    known_ips: Vec<String>,
     /// Invitation codes of friends connected over the internet, so they are found again after a restart.
     friend_codes: Vec<String>,
     input_device: String,
@@ -70,7 +68,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             nickname: "Friend".into(),
-            known_ips: vec![],
             friend_codes: vec![],
             input_device: String::new(),
             output_device: String::new(),
@@ -133,15 +130,6 @@ fn save_settings(settings: &Settings) {
     }
 }
 
-fn parse_known_ip(text: &str) -> Option<SocketAddr> {
-    let ip: Ipv4Addr = text.trim().parse().ok()?;
-    if ip.octets()[0] == 26 || ip.is_loopback() {
-        Some(SocketAddr::V4(SocketAddrV4::new(ip, CONTROL_PORT)))
-    } else {
-        None
-    }
-}
-
 #[cfg(target_os = "windows")]
 #[repr(C)]
 struct WinSystemTime { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, millis: u16 }
@@ -181,8 +169,6 @@ pub struct FriendsApp {
     mesh: Option<Mesh>,
     peers: Vec<PeerView>,
     network_error: Option<String>,
-    friend_ip: String,
-    friend_ip_error: Option<String>,
     nickname_draft: String,
     draft: String,
     messages: Vec<ChatEntry>,
@@ -211,7 +197,6 @@ pub struct FriendsApp {
     chat_unread: usize,
     voice_started_at: Option<Instant>,
     last_notice: Option<(String, Instant)>,
-    add_friend_open: bool,
     direct: ui::DirectState,
     /// While `Some`, the next key press becomes the Push-to-Talk key. Holds keys that were already down.
     ptt_capture: Option<HashSet<i32>>,
@@ -242,7 +227,6 @@ pub struct FriendsApp {
     prev_camera: bool,
     prev_sharing: bool,
     prev_voice_peers: HashSet<u64>,
-    ip_copied_at: Option<Instant>,
     /// Cameras reported by Windows as `(index, name)`; filled by a background thread.
     cameras: Arc<Mutex<Vec<(u32, String)>>>,
     cameras_loading: Arc<AtomicBool>,
@@ -264,19 +248,16 @@ impl Default for FriendsApp {
         let saved_share_height = settings.share_height;
         let saved_share_fps = settings.share_fps;
         let saved_gate_threshold = settings.gate_threshold.clamp(0.003, 0.08);
-        let seeds = settings.known_ips.iter().filter_map(|ip| parse_known_ip(ip)).collect();
-        let (mesh, network_error) = match Mesh::start(settings.nickname.clone(), seeds) {
+        let (mesh, network_error) = match Mesh::start(settings.nickname.clone()) {
             Ok(mesh) => (Some(mesh), None),
             Err(error) => (None, Some(error)),
         };
-        let app = Self {
+        let mut app = Self {
             volume: Arc::new(AtomicU32::new(settings.volume.clamp(0.0, 2.0).to_bits())),
             settings,
             mesh,
             peers: vec![],
             network_error,
-            friend_ip: String::new(),
-            friend_ip_error: None,
             nickname_draft: saved_nickname,
             draft: String::new(),
             messages: vec![ChatEntry {
@@ -310,7 +291,6 @@ impl Default for FriendsApp {
             chat_unread: 0,
             voice_started_at: None,
             last_notice: None,
-            add_friend_open: false,
             direct: ui::DirectState::default(),
             ptt_capture: None,
             camera_stall_reported: false,
@@ -338,12 +318,12 @@ impl Default for FriendsApp {
             prev_camera: false,
             prev_sharing: false,
             prev_voice_peers: HashSet::new(),
-            ip_copied_at: None,
             cameras: Arc::new(Mutex::new(Vec::new())),
             cameras_loading: Arc::new(AtomicBool::new(false)),
         };
         app.refresh_cameras();
         app.apply_saved_codes();
+        app.start_inspection();
         app
     }
 }
@@ -361,16 +341,6 @@ impl FriendsApp {
         }
         self.messages.push(ChatEntry { time: clock_now(), name: String::new(), text, system: true, repeat: 1 });
         if self.messages.len() > 600 { self.messages.remove(0); }
-    }
-
-    fn remember_ip(&mut self, address: SocketAddr) {
-        // Friends from the internet are remembered through their codes, not by address.
-        if parse_known_ip(&address.ip().to_string()).is_none() { return; }
-        let ip = address.ip().to_string();
-        if !self.settings.known_ips.contains(&ip) && self.settings.known_ips.len() < 32 {
-            self.settings.known_ips.push(ip);
-            save_settings(&self.settings);
-        }
     }
 
     fn poll_events(&mut self) {
@@ -407,36 +377,12 @@ impl FriendsApp {
                     self.messages.push(ChatEntry { time: clock_now(), name, text, system: false, repeat: 1 });
                     if self.messages.len() > 600 { self.messages.remove(0); }
                 }
-                MeshEvent::LearnedAddress(address) => self.remember_ip(address),
-            }
-        }
-    }
-
-    fn add_friend(&mut self) {
-        let text = self.friend_ip.trim().to_string();
-        match parse_known_ip(&text) {
-            Some(address) => {
-                self.remember_ip(address);
-                if let Some(mesh) = &self.mesh {
-                    mesh.add_peer(address);
-                }
-                self.friend_ip.clear();
-                self.friend_ip_error = None;
-                self.notice(trf("Looking for a friend at {address}. They will appear in the list as soon as they answer.", &[("address", &text)]));
-            }
-            None => {
-                self.friend_ip_error = Some(if text.is_empty() {
-                    tr("Enter your friend's address, for example 26.12.34.56").to_string()
-                } else {
-                    trf("“{text}” does not look like a Radmin VPN address. It looks like 26.12.34.56", &[("text", &text)])
-                });
             }
         }
     }
 
     fn retry_network(&mut self) {
-        let seeds = self.settings.known_ips.iter().filter_map(|ip| parse_known_ip(ip)).collect();
-        match Mesh::start(self.settings.nickname.clone(), seeds) {
+        match Mesh::start(self.settings.nickname.clone()) {
             Ok(mesh) => {
                 self.mesh = Some(mesh);
                 self.apply_saved_codes();

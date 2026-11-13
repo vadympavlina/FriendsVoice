@@ -2,12 +2,12 @@ FRIENDS VOICE - WINDOWS 10/11 X64
 =================================
 
 Native Rust desktop P2P voice, chat and webcam for up to 5 friends.
-No server, no web browser, no installer. Radmin VPN required.
+No server, no VPN, no web browser, no installer.
 Extract the ZIP and run friends-voice.exe on every participating computer.
 
 LAYOUT
  - Left: voice channel with participants, friends in the network,
-   your Radmin VPN address (copy button), user bar (mic, sound, settings).
+   connection status and "Connect a friend", user bar (mic, sound, settings).
  - Middle: call stage with participant tiles and call controls.
  - Right: chat with search. Repeated system notices are folded (x3).
  - Settings is a full page: Sound, Video, General, About.
@@ -85,13 +85,14 @@ GENERAL CHECKLIST
  3. Theatre mode (Ctrl+E) with 1, 2, 3 and 5 people; unread chat badge.
  4. Friends can leave and rejoin without ending the call for others.
  5. One UDP port, 45888, carries chat, voice, webcam and screen share.
- 6. WITHOUT VPN (two PCs in different homes, Radmin turned off): both press
-    "Connect without VPN", swap codes, BOTH paste the other's code. The friend
+ 6. TWO PCs in different homes: both press "Connect a friend", swap codes, BOTH paste the other's code. The friend
     must appear within ~10 s; then test voice, camera and screen share.
     Also test: same Wi-Fi (code carries the LAN address), a damaged code
     (clear error), your own code (clear error), only one side pasting
     (after 25 s: "no answer" with an explanation), a phone hotspot
     (symmetric NAT: the app must say that a direct connection is unlikely).
+    If a friend does not appear, the dialog shows sent/received counters per
+    address: send them with the report from Settings > About.
 
 KNOWN LIMITS
  - Webcam is JPEG over UDP. Screen share is NOT implemented.

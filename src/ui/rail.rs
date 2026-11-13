@@ -71,7 +71,7 @@ impl FriendsApp {
                         ui.horizontal(|ui| {
                             ui.add_space(8.0);
                             ui.add(egui::Label::new(text(
-                                tr("Nobody yet. Add a friend by their Radmin VPN address."), 12.5, TEXT3)).wrap());
+                                tr("Nobody yet. Press “Connect a friend” and exchange codes."), 12.5, TEXT3)).wrap());
                         });
                     }
 
@@ -82,12 +82,17 @@ impl FriendsApp {
     }
 
     pub(super) fn network_block(&mut self, ui: &mut Ui) {
-        let ip = self.mesh.as_ref().and_then(|m| m.local_radmin_ips.first().copied());
         let connected = self.mesh.is_some();
+        let (checking, kind) = self.direct_status();
         // One plain sentence about the connection, then what to do about it.
         let (color, status) = if !connected { (RED, tr("No connection")) }
-            else if ip.is_none() { (WARN, tr("Radmin VPN not found")) }
-            else { (GREEN, tr("Connected to Radmin VPN")) };
+            else if checking { (TEXT3, tr("Checking your connection…")) }
+            else { match kind {
+                NatKind::Friendly => (GREEN, tr("Ready for direct connections")),
+                NatKind::Unknown => (TEXT2, tr("Connection partly checked")),
+                NatKind::Symmetric => (WARN, tr("Direct connection may fail")),
+                NatKind::Offline => (RED, tr("No internet")),
+            } };
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
@@ -105,66 +110,10 @@ impl FriendsApp {
                 ui.add_space(8.0);
                 if primary_button(ui, tr("Try again"), true) { self.retry_network(); }
             });
-        } else if ip.is_none() {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(text(
-                    tr("Start Radmin VPN and join your friends' network. Your address will appear here."), 12.5, TEXT3)).wrap());
-            });
-        }
-        if let Some(ip) = ip {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(text(tr("Your address: give it to your friends"), 12.0, TEXT3));
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(mono(ip.to_string(), 14.0, TEXT));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(4.0);
-                    let copied = self.ip_copied_at.is_some_and(|t| t.elapsed().as_secs() < 2);
-                    if icon_button(ui, if copied { ph::CHECK } else { ph::COPY },
-                        if copied { tr("Copied") } else { tr("Copy your address") }, false, 28.0) {
-                        ui.output_mut(|o| o.copied_text = ip.to_string());
-                        self.ip_copied_at = Some(Instant::now());
-                    }
-                });
-            });
         }
         ui.add_space(4.0);
-        if nav_row(ui, ph::USER_PLUS, tr("Add a friend by address"), self.add_friend_open, true, 0).clicked() {
-            self.add_friend_open = !self.add_friend_open;
-        }
-        if nav_row(ui, ph::GLOBE, tr("Connect without VPN"), self.direct.open, self.mesh.is_some(), 0).clicked() {
+        if nav_row(ui, ph::USER_PLUS, tr("Connect a friend"), self.direct.open, connected, 0).clicked() {
             self.open_connect_window();
-        }
-        if self.add_friend_open {
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width() - 8.0);
-                    ui.add(egui::Label::new(text(
-                        tr("Friends are usually found automatically. If not, enter the address from your friend's Radmin VPN; it starts with 26. The app remembers it."),
-                        12.0, TEXT3)).wrap());
-                    ui.add_space(2.0);
-                    let entry = ui.add(egui::TextEdit::singleline(&mut self.friend_ip)
-                        .hint_text("26.12.34.56")
-                        .font(FontId::monospace(13.0))
-                        .margin(Margin::symmetric(10.0, 8.0))
-                        .desired_width(f32::INFINITY));
-                    if entry.changed() { self.friend_ip_error = None; }
-                    let submit = entry.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if let Some(error) = &self.friend_ip_error {
-                        ui.add(egui::Label::new(text(error.clone(), 12.0, RED)).wrap());
-                    }
-                    ui.add_space(2.0);
-                    if (primary_button(ui, tr("Find friend"), self.mesh.is_some()) || submit)
-                        && self.mesh.is_some() {
-                        self.add_friend();
-                    }
-                });
-            });
         }
     }
 

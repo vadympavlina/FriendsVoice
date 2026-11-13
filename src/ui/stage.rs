@@ -75,7 +75,6 @@ impl FriendsApp {
     pub(super) fn lobby(&mut self, ui: &mut Ui, area: Rect) {
         let in_channel: Vec<String> = self.peers.iter().filter(|p| p.voice).map(|p| p.name.clone()).collect();
         let nobody_online = self.peers.is_empty();
-        let ip = self.mesh.as_ref().and_then(|m| m.local_radmin_ips.first().copied());
         let content_h = if nobody_online { 400.0 } else { 270.0 };
         let width = area.width().min(540.0);
         let rect = Rect::from_center_size(
@@ -121,26 +120,16 @@ impl FriendsApp {
                         ui.label(strong(tr("How to invite friends"), 14.0, TEXT));
                         ui.add_space(4.0);
                         for step in [
-                            tr("1. Everyone installs Radmin VPN and joins the same network."),
-                            tr("2. Friends find each other automatically. If not, exchange Radmin addresses."),
+                            tr("1. Press “Connect a friend” and copy your code."),
+                            tr("2. Send it to your friend and paste theirs. Your friend does the same."),
                             tr("3. Press “Join voice”."),
                         ] {
                             ui.add(egui::Label::new(text(step, 13.0, TEXT2)).wrap());
                         }
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if let Some(ip) = ip {
-                                if quiet_button(ui, tr("Copy my address")) {
-                                    ui.output_mut(|o| o.copied_text = ip.to_string());
-                                    self.ip_copied_at = Some(Instant::now());
-                                    self.notice(trf("Address {ip} copied. Send it to your friend.", &[("ip", &ip)]));
-                                }
-                            }
-                            if quiet_button(ui, tr("Add a friend by address")) {
-                                self.sidebar_open = true;
-                                self.add_friend_open = true;
-                            }
-                        });
+                        if primary_button(ui, tr("Connect a friend"), self.mesh.is_some()) {
+                            self.open_connect_window();
+                        }
                     });
                 }
             });

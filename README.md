@@ -2,31 +2,25 @@
 
 **English** · [Українська](README.uk.md) · [Русский](README.ru.md)
 
-A Discord-style voice chat for friends, with no server. A native Windows app written in **Rust + egui**: voice, camera, screen sharing and text chat go straight between the computers of 2–5 friends in a shared **private Radmin VPN network**.
+A Discord-style voice chat for friends, with no server. A native Windows app written in **Rust + egui**: voice, camera, screen sharing and text chat go straight between the computers of 2–5 friends over the internet. No server, no account, no VPN.
 
 ## Getting started
-1. Everyone installs Radmin VPN and joins the same trusted network.
-2. Download `FriendsVoice-Windows-x64.zip` from [Releases](https://github.com/vadympavlina/FriendsVoice/releases), unpack it and run `friends-voice.exe`.
-3. Friends find each other automatically. If not, press “Add a friend by address” in the left panel and enter their `26.x.x.x` address.
-4. Click the “General” channel or the “Join voice” button.
+1. Download `FriendsVoice-Windows-x64.zip` from [Releases](https://github.com/vadympavlina/FriendsVoice/releases), unpack it and run `friends-voice.exe`. If Windows asks about the firewall, allow it on private **and** public networks.
+2. Press **“Connect a friend”** in the left panel. The app checks your router and shows your short code (`FV-…`).
+3. Send your code to your friend in any messenger and paste their code into “Friend's code”. **Both of you must paste the other's code**: that is what opens both routers at the same moment (UDP hole punching).
+4. The friend appears in the list within a few seconds. Click “Join voice”. Codes are remembered, so after a restart friends are found again.
 
-Everything (chat, voice, camera, screen) uses a single UDP port, 45888.
+For three friends it is enough that one person exchanges codes with the other two; the app then introduces them to each other. If two friends do not find each other, they exchange codes too.
 
-## Without a VPN (direct connection)
-Radmin is not required. In the left panel press **“Connect without VPN”**:
-1. The app checks your router and shows your short code (`FV-…`). No server is involved.
-2. Send your code to your friend in any messenger and paste their code into “Friend's code”. **Both of you must paste the other's code**: that is what opens both routers at the same moment (UDP hole punching).
-3. The friend appears in the list within a few seconds. Codes are remembered, so after a restart friends are found again.
+It works with most home routers (UPnP is tried automatically). It does **not** work when a router uses a different public port for every connection (symmetric NAT, common on mobile internet and some providers); the app says so plainly and shows what was sent and received. There is no relay server, so media never passes through a third party. Friends on the same Wi-Fi are also found automatically.
 
-It works with most home routers (UPnP is tried automatically). It does **not** work when a router uses a different public port for every connection (symmetric NAT, common on mobile internet and some providers); the app says so plainly and Radmin VPN remains the way. There is no relay server, so media never passes through a third party.
-
-All traffic uses one UDP port, 45888. From the internet only friends whose code you pasted are accepted; everyone else is ignored. Codes contain your public IP address: share them only with friends.
+Everything (chat, voice, camera, screen) uses one UDP port, 45888. From the internet only friends whose code you pasted are accepted; everyone else is ignored. Codes contain your public IP address: share them only with friends.
 
 ## Languages
 English (default), Українська and Русский. Switch in Settings → Profile or on the start screen; the change is instant.
 
 ## Interface
-- **Left:** the voice channel with its people, friends on the network, your Radmin address (with a copy button), and the user bar (microphone, sound, settings). A thin green line over the user bar shows that your microphone hears you.
+- **Left:** the voice channel with its people, friends on the network, the connection status with the “Connect a friend” button, and the user bar (microphone, sound, settings). A thin green line over the user bar shows that your microphone hears you.
 - **Middle:** the stage with a tile per person and the call controls. The speaker gets a green frame.
 - **Right:** chat with search and clickable links. Repeated notices fold into one (“×3”). A quiet sound and a flashing taskbar button tell you about new messages when the window is in the background.
 

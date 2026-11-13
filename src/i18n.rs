@@ -264,10 +264,12 @@ mod tests {
     fn the_table_has_no_unused_or_duplicate_entries() {
         let used = used_texts();
         let mut seen = HashSet::new();
+        let mut unused = Vec::new();
         for (en, _, _) in TABLE {
             assert!(seen.insert(*en), "duplicate entry: {en}");
-            assert!(used.contains(*en), "entry is not used in the code: {en}");
+            if !used.contains(*en) { unused.push(*en); }
         }
+        assert!(unused.is_empty(), "entries not used in the code:\n{}", unused.join("\n"));
     }
 
     #[test]
