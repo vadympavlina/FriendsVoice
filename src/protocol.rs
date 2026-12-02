@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-/// This is a decentralized mesh. Each client owns its control and voice UDP sockets.
+/// A decentralized mesh. Every client has one UDP socket on this port; chat, voice, camera
+/// and screen sharing all travel through it (see `transport.rs`).
 pub const CONTROL_PORT: u16 = 45888;
-pub const AUDIO_PORT: u16 = 45889;
-pub const VIDEO_PORT: u16 = 45890;
+
 pub const MAX_NODES: usize = 5;
-/// Media packet layout changed in 0.8: every participant must upgrade.
-pub const PROTOCOL_VERSION: u16 = 8;
+/// 9: one shared UDP socket and a magic byte on voice packets; every participant must upgrade.
+pub const PROTOCOL_VERSION: u16 = 9;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

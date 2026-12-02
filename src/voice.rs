@@ -1,4 +1,5 @@
-use crate::protocol::AUDIO_PORT;
+use crate::i18n::{tr, trf};
+use crate::transport::{Channel, Datagram, Transport};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     SampleFormat, SampleRate, Stream, StreamConfig,
@@ -6,7 +7,7 @@ use cpal::{
 use opus::{Application, Channels, Decoder, Encoder};
 use std::{
     collections::{HashMap, VecDeque},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::SocketAddr,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
@@ -28,6 +29,44 @@ fn key_is_down(vkey: i32) -> bool {
     { unsafe { (GetAsyncKeyState(vkey) as u16 & 0x8000) != 0 } }
     #[cfg(not(target_os = "windows"))]
     { let _ = vkey; false }
+}
+/// Every key or mouse button currently held, as Windows virtual-key codes.
+/// Left and right mouse buttons are skipped so clicking the UI never binds them,
+/// and the generic Shift/Ctrl/Alt codes are skipped in favour of the left/right ones.
+pub fn pressed_keys() -> Vec<i32> {
+    (0x03..=0xFE)
+        .filter(|vk| !(0x10..=0x12).contains(vk))
+        .filter(|vk| key_is_down(*vk))
+        .collect()
+}
+
+/// Human-readable name of a virtual-key code for the settings screen.
+pub fn vk_name(vk: i32) -> String {
+    match vk {
+        0x03 => "Cancel".into(), 0x04 => tr("Middle mouse button").into(),
+        0x05 => tr("Mouse 4 (side)").into(), 0x06 => tr("Mouse 5 (side)").into(),
+        0x08 => "Backspace".into(), 0x09 => "Tab".into(), 0x0D => "Enter".into(),
+        0x13 => "Pause".into(), 0x14 => "Caps Lock".into(), 0x1B => "Esc".into(),
+        0x20 => tr("Space").into(), 0x21 => "Page Up".into(), 0x22 => "Page Down".into(),
+        0x23 => "End".into(), 0x24 => "Home".into(), 0x25 => "←".into(),
+        0x26 => "↑".into(), 0x27 => "→".into(), 0x28 => "↓".into(),
+        0x2C => "Print Screen".into(), 0x2D => "Insert".into(), 0x2E => "Delete".into(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x5B => "Left Win".into(), 0x5C => "Right Win".into(), 0x5D => "Menu".into(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x6A => "Num *".into(), 0x6B => "Num +".into(), 0x6D => "Num −".into(),
+        0x6E => "Num .".into(), 0x6F => "Num /".into(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x90 => "Num Lock".into(), 0x91 => "Scroll Lock".into(),
+        0xA0 => "Left Shift".into(), 0xA1 => "Right Shift".into(),
+        0xA2 => "Left Ctrl".into(), 0xA3 => "Right Ctrl".into(),
+        0xA4 => "Left Alt".into(), 0xA5 => "Right Alt".into(),
+        0xBA => ";".into(), 0xBB => "=".into(), 0xBC => ",".into(), 0xBD => "-".into(),
+        0xBE => ".".into(), 0xBF => "/".into(), 0xC0 => "`".into(), 0xDB => "[".into(),
+        0xDC => "\\".into(), 0xDD => "]".into(), 0xDE => "'".into(),
+        other => trf("Key 0x{code}", &[("code", &format!("{other:02X}"))]),
+    }
 }
 pub const PTT_VK: i32 = 0x77; // F8 default, user-selectable
 pub const MUTE_VK: i32 = 0x78; // F9
@@ -53,17 +92,17 @@ const FRAME_SIZE: usize = 960; // 20 ms at 48 kHz
 // Never let a temporary WASAPI stall build up half a second of stale speech.
 const MAX_AUDIO_QUEUE: usize = 6 * FRAME_SIZE;
 const MAX_CAPTURE_QUEUE: usize = 6 * FRAME_SIZE;
-const AUDIO_HEADER_BYTES: usize = 20; // 64-bit peer id + 64-bit call id + 32-bit sequence
+const AUDIO_HEADER_BYTES: usize = 21; // magic byte + 64-bit peer id + 64-bit call id + 32-bit sequence
 /// Circular sequence comparison; reordered and duplicate UDP packets must not re-decode Opus.
 fn sequence_is_newer(candidate: u32, previous: u32) -> bool {
     let distance = candidate.wrapping_sub(previous);
     distance != 0 && distance < (1u32 << 31)
 }
 fn parse_audio_packet(packet: &[u8]) -> Option<(u64, u64, u32, &[u8])> {
-    if packet.len() <= AUDIO_HEADER_BYTES { return None; }
-    let user_id = u64::from_be_bytes(packet[0..8].try_into().ok()?);
-    let session_id = u64::from_be_bytes(packet[8..16].try_into().ok()?);
-    let seq = u32::from_be_bytes(packet[16..20].try_into().ok()?);
+    if packet.len() <= AUDIO_HEADER_BYTES || packet[0] != crate::transport::magic::VOICE { return None; }
+    let user_id = u64::from_be_bytes(packet[1..9].try_into().ok()?);
+    let session_id = u64::from_be_bytes(packet[9..17].try_into().ok()?);
+    let seq = u32::from_be_bytes(packet[17..21].try_into().ok()?);
     Some((user_id, session_id, seq, &packet[AUDIO_HEADER_BYTES..]))
 }
 struct OpusStream {
@@ -140,14 +179,6 @@ impl Drop for VoiceSession {
     }
 }
 
-fn recoverable_udp_receive_error(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.kind() == std::io::ErrorKind::TimedOut
-        || error.kind() == std::io::ErrorKind::Interrupted
-        // Windows reports ICMP Port Unreachable following UDP send as 10054.
-        || error.raw_os_error() == Some(10054)
-}
-
 pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
     let mut result: Vec<String> = host.input_devices()
@@ -168,6 +199,15 @@ pub fn list_output_devices() -> Vec<String> {
     result
 }
 
+/// Finds an output device by name, falling back to the system default.
+pub fn find_output_device(name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if name.is_empty() { return host.default_output_device(); }
+    host.output_devices().ok()
+        .and_then(|mut devices| devices.find(|d| d.name().ok().as_deref() == Some(name)))
+        .or_else(|| host.default_output_device())
+}
+
 fn sample_format_priority(format: SampleFormat) -> usize {
     match format {
         SampleFormat::F32 => 0,
@@ -178,7 +218,7 @@ fn sample_format_priority(format: SampleFormat) -> usize {
 }
 fn input_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat), String> {
     device.supported_input_configs()
-        .map_err(|e| format!("Налаштування мікрофона: {e}"))?
+        .map_err(|e| trf("Microphone settings: {error}", &[("error", &e)]))?
         .filter(|r| sample_format_priority(r.sample_format()) < 9
             && r.min_sample_rate().0 <= SAMPLE_RATE
             && r.max_sample_rate().0 >= SAMPLE_RATE)
@@ -191,11 +231,11 @@ fn input_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat), S
                 buffer_size: cpal::BufferSize::Default,
             }, format)
         })
-        .ok_or_else(|| "Мікрофон не підтримує 48 кГц у форматі F32/I16/U16.".to_string())
+        .ok_or_else(|| tr("The microphone does not support 48 kHz in F32/I16/U16 format.").to_string())
 }
-fn output_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat), String> {
+pub fn output_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat), String> {
     device.supported_output_configs()
-        .map_err(|e| format!("Налаштування динаміків: {e}"))?
+        .map_err(|e| trf("Speaker settings: {error}", &[("error", &e)]))?
         .filter(|r| sample_format_priority(r.sample_format()) < 9
             && r.min_sample_rate().0 <= SAMPLE_RATE
             && r.max_sample_rate().0 >= SAMPLE_RATE)
@@ -208,7 +248,7 @@ fn output_config(device: &cpal::Device) -> Result<(StreamConfig, SampleFormat), 
                 buffer_size: cpal::BufferSize::Default,
             }, format)
         })
-        .ok_or_else(|| "Навушники не підтримують 48 кГц у форматі F32/I16/U16.".to_string())
+        .ok_or_else(|| tr("The headphones do not support 48 kHz in F32/I16/U16 format.").to_string())
 }
 fn capture_buffer<T: Copy>(
     buffer: &[T],
@@ -275,9 +315,12 @@ fn to_u16(value: f32) -> u16 {
 }
 
 impl VoiceSession {
+    /// Every setting is a shared atomic so the UI can change it while the call is running.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         my_id: u64,
-        peers: Arc<Mutex<Vec<Ipv4Addr>>>,
+        transport: Arc<Transport>,
+        peers: Arc<Mutex<Vec<SocketAddr>>>,
         input_name: &str,
         output_name: &str,
         mic_enabled: Arc<AtomicBool>,
@@ -288,11 +331,7 @@ impl VoiceSession {
         deafened: Arc<AtomicBool>,
         volume: Arc<AtomicU32>,
     ) -> Result<Self, String> {
-        let socket = UdpSocket::bind(("0.0.0.0", AUDIO_PORT))
-            .map_err(|e| format!("Не вдалося відкрити голосовий P2P UDP-порт {AUDIO_PORT}: {e}"))?;
-        socket.set_read_timeout(Some(Duration::from_millis(200)))
-            .map_err(|e| e.to_string())?;
-        let receiver = socket.try_clone().map_err(|e| e.to_string())?;
+        let receiver = transport.subscribe(Channel::Voice);
 
         let host = cpal::default_host();
         let input = if input_name.is_empty() {
@@ -301,14 +340,14 @@ impl VoiceSession {
             host.input_devices().ok().and_then(|mut devices| {
                 devices.find(|d| d.name().ok().as_deref() == Some(input_name))
             }).or_else(|| host.default_input_device())
-        }.ok_or("Не знайдено мікрофон")?;
+        }.ok_or(tr("Microphone not found"))?;
         let output = if output_name.is_empty() {
             host.default_output_device()
         } else {
             host.output_devices().ok().and_then(|mut devices| {
                 devices.find(|d| d.name().ok().as_deref() == Some(output_name))
             }).or_else(|| host.default_output_device())
-        }.ok_or("Не знайдено пристрій відтворення")?;
+        }.ok_or(tr("Playback device not found"))?;
 
         let (in_config, in_format) = input_config(&input)?;
         let (out_config, out_format) = output_config(&output)?;
@@ -354,8 +393,8 @@ impl VoiceSession {
                         |x| (x as f32 - 32768.0) / 32768.0),
                     |err| eprintln!("Audio input: {err}"), None)
             }
-            _ => return Err("Формат мікрофона не підтримується".into()),
-        }.map_err(|e| format!("Мікрофон: {e}"))?;
+            _ => return Err(tr("Unsupported microphone format").into()),
+        }.map_err(|e| trf("Microphone: {error}", &[("error", &e)]))?;
 
         let output_stream = match out_format {
             SampleFormat::F32 => {
@@ -388,11 +427,11 @@ impl VoiceSession {
                         buf, out_channels, &p, &gains, &deaf, &v, to_u16),
                     |err| eprintln!("Audio output: {err}"), None)
             }
-            _ => return Err("Формат навушників не підтримується".into()),
-        }.map_err(|e| format!("Відтворення: {e}"))?;
+            _ => return Err(tr("Unsupported headphone format").into()),
+        }.map_err(|e| trf("Playback: {error}", &[("error", &e)]))?;
 
-        input_stream.play().map_err(|e| format!("Запуск мікрофона: {e}"))?;
-        output_stream.play().map_err(|e| format!("Запуск динаміків: {e}"))?;
+        input_stream.play().map_err(|e| trf("Could not start the microphone: {error}", &[("error", &e)]))?;
+        output_stream.play().map_err(|e| trf("Could not start the speakers: {error}", &[("error", &e)]))?;
 
         let mic = Arc::clone(&mic_enabled);
         let send_peers = Arc::clone(&peers);
@@ -448,15 +487,15 @@ impl VoiceSession {
                 if !should_transmit { continue; }
                 if let Ok(n) = encoder.encode_float(&pcm, &mut payload) {
                     let mut packet = Vec::with_capacity(AUDIO_HEADER_BYTES + n);
+                    packet.push(crate::transport::magic::VOICE);
                     packet.extend_from_slice(&my_id.to_be_bytes());
                     packet.extend_from_slice(&stream_id.to_be_bytes());
                     packet.extend_from_slice(&sequence.to_be_bytes());
                     packet.extend_from_slice(&payload[..n]);
                     sequence = sequence.wrapping_add(1);
                     let destinations = send_peers.lock().map(|p| p.clone()).unwrap_or_default();
-                    for ip in destinations {
-                        let addr = SocketAddr::V4(SocketAddrV4::new(ip, AUDIO_PORT));
-                        if socket.send_to(&packet, addr).is_ok() {
+                    for addr in destinations {
+                        if transport.send_to(&packet, addr).is_ok() {
                             sent_count.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -467,7 +506,7 @@ impl VoiceSession {
         let recv_peers = Arc::clone(&peers);
         let stop_recv = Arc::clone(&stop);
         let receive_count = Arc::clone(&packets_received);
-        let error_count = Arc::clone(&udp_errors);
+        
         let speaking_ref = Arc::clone(&active_speakers);
         let dropped_counter = Arc::clone(&duplicate_packets);
         let concealed_counter = Arc::clone(&concealed_frames);
@@ -475,19 +514,13 @@ impl VoiceSession {
             let mut decoders: HashMap<u64, OpusStream> = HashMap::new();
             let mut last_audio: HashMap<u64, Instant> = HashMap::new();
             let mut last_cleanup = Instant::now();
-            let mut input = [0u8; 1500];
             let mut decoded = [0f32; 5760];
             while !stop_recv.load(Ordering::Relaxed) {
-                match receiver.recv_from(&mut input) {
-                    Ok((n, addr)) if n > AUDIO_HEADER_BYTES && addr.port() == AUDIO_PORT && {
-                        match addr.ip() {
-                            IpAddr::V4(ip) => recv_peers.lock()
-                                .map(|known| known.contains(&ip)).unwrap_or(false),
-                            _ => false,
-                        }
-                    } => {
+                match receiver.recv_timeout(Duration::from_millis(200)) {
+                    Ok(Datagram { data: input, from: addr }) if input.len() > AUDIO_HEADER_BYTES
+                        && recv_peers.lock().map(|known| known.iter().any(|a| a.ip() == addr.ip())).unwrap_or(false) => {
                         let Some((id, session_id, seq, compressed)) =
-                            parse_audio_packet(&input[..n]) else { continue };
+                            parse_audio_packet(&input) else { continue };
                         if id == my_id { continue; }
                         let session_changed = !decoders.get(&id)
                             .is_some_and(|d| d.session_id == session_id);
@@ -542,18 +575,8 @@ impl VoiceSession {
                         }
                     }
                     Ok(_) => {}
-                    Err(e) if recoverable_udp_receive_error(&e) => {
-                        if e.raw_os_error() == Some(10054) {
-                            error_count.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    Err(e) => {
-                        error_count.fetch_add(1, Ordering::Relaxed);
-                        eprintln!("Friends Voice UDP receive error (retrying): {e}");
-                        // Do not permanently kill audio reception after a transient network
-                        // failure. This is especially important during Radmin VPN changes.
-                        thread::sleep(Duration::from_millis(80));
-                    },
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 // A user who disappears should not leave an Opus decoder and jitter buffer
                 // in memory for the rest of a long-running room session.
@@ -611,6 +634,7 @@ mod tests {
     #[test]
     fn voice_packet_header_and_ordering() {
         let mut packet = Vec::new();
+        packet.push(crate::transport::magic::VOICE);
         packet.extend_from_slice(&5u64.to_be_bytes());
         packet.extend_from_slice(&42u64.to_be_bytes());
         packet.extend_from_slice(&u32::MAX.to_be_bytes());
@@ -637,17 +661,28 @@ mod tests {
     }
 
     #[test]
+    fn key_names_are_readable() {
+        assert_eq!(vk_name(0x77), "F8");
+        assert_eq!(vk_name(0x41), "A");
+        assert_eq!(vk_name(0x35), "5");
+        assert_eq!(vk_name(0x05), "Mouse 4 (side)");
+        assert_eq!(vk_name(0x62), "Num 2");
+        assert_eq!(vk_name(0xA2), "Left Ctrl");
+        assert_eq!(vk_name(0x87), "F24");
+        assert!(vk_name(0xE9).starts_with("Key 0x"));
+    }
+    #[test]
+    fn pressed_keys_never_reports_clicks_or_generic_modifiers() {
+        // Nothing is held on a CI machine; the list must simply be valid.
+        assert!(pressed_keys().iter().all(|vk| !matches!(vk, 0x01 | 0x02 | 0x10 | 0x11 | 0x12)));
+    }
+
+    #[test]
     fn ptt_logic() {
         assert!(allowed_to_transmit(true, false, false));
         assert!(!allowed_to_transmit(false, false, true));
         assert!(!allowed_to_transmit(true, true, false));
         assert!(allowed_to_transmit(true, true, true));
-    }
-
-    #[test]
-    fn windows_udp_icmp_reset_is_recoverable() {
-        let error = std::io::Error::from_raw_os_error(10054);
-        assert!(recoverable_udp_receive_error(&error));
     }
 
     #[test]
