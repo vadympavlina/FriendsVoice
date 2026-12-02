@@ -159,6 +159,9 @@ impl FriendsApp {
                     }
                 });
                 if let Some(report) = &report {
+                    if report.ipv6.is_some() {
+                        Self::hint(ui, tr("Your computer has an IPv6 address. If your friend has one too, this is the most reliable way to connect."));
+                    }
                     if report.forwarded.is_some() {
                         Self::hint(ui, tr("The port was opened on your router automatically (UPnP)."));
                     }

@@ -9,19 +9,19 @@
 //! It works with most home routers. It cannot work when a router gives a new public port
 //! for every destination (a "symmetric NAT", usual for mobile internet and some
 //! providers); the app then says so plainly instead of failing silently.
-use crate::policy::{is_private_network, is_public_unicast};
+use crate::policy::{is_private_ip, is_private_network, is_public_ip, is_public_unicast};
 use crate::transport::{Channel, Transport};
 use std::{
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket},
     time::{Duration, Instant},
 };
 
 // ── Invitation codes ───────────────────────────────────────────────────────
 
 const CODE_PREFIX: &str = "FV";
-const CODE_VERSION: u8 = 1;
-const MAX_ENDPOINTS: usize = 6;
+const CODE_VERSION: u8 = 2;
+const MAX_ENDPOINTS: usize = 8;
 const MAX_NAME_BYTES: usize = 16;
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -95,17 +95,17 @@ fn short_name(name: &str) -> String {
 
 impl InviteCode {
     pub fn encode(&self) -> String {
-        let endpoints: Vec<(Ipv4Addr, u16)> = self.endpoints.iter().filter_map(|a| match a.ip() {
-            IpAddr::V4(ip) => Some((ip, a.port())),
-            IpAddr::V6(_) => None,
-        }).take(MAX_ENDPOINTS).collect();
+        let endpoints: Vec<SocketAddr> = self.endpoints.iter().copied().take(MAX_ENDPOINTS).collect();
         let name = short_name(&self.name);
         let mut bytes = vec![CODE_VERSION];
         bytes.extend_from_slice(&self.id.to_be_bytes());
         bytes.push(endpoints.len() as u8);
-        for (ip, port) in &endpoints {
-            bytes.extend_from_slice(&ip.octets());
-            bytes.extend_from_slice(&port.to_be_bytes());
+        for endpoint in &endpoints {
+            match endpoint.ip() {
+                IpAddr::V4(ip) => { bytes.push(4); bytes.extend_from_slice(&ip.octets()); }
+                IpAddr::V6(ip) => { bytes.push(6); bytes.extend_from_slice(&ip.octets()); }
+            }
+            bytes.extend_from_slice(&endpoint.port().to_be_bytes());
         }
         bytes.push(name.len() as u8);
         bytes.extend_from_slice(name.as_bytes());
@@ -131,16 +131,26 @@ impl InviteCode {
         let id = u64::from_be_bytes(payload[1..9].try_into().map_err(|_| CodeError::Damaged)?);
         let count = payload[9] as usize;
         let mut at = 10;
-        if count > MAX_ENDPOINTS || payload.len() < at + count * 6 + 1 { return Err(CodeError::Damaged); }
+        if count > MAX_ENDPOINTS { return Err(CodeError::Damaged); }
         let mut endpoints = Vec::new();
         for _ in 0..count {
-            let ip = Ipv4Addr::new(payload[at], payload[at + 1], payload[at + 2], payload[at + 3]);
-            let port = u16::from_be_bytes([payload[at + 4], payload[at + 5]]);
-            at += 6;
-            if port != 0 && (is_public_unicast(ip) || is_private_network(ip)) && !ip.is_loopback() {
-                endpoints.push(SocketAddr::new(IpAddr::V4(ip), port));
+            let family = *payload.get(at).ok_or(CodeError::Damaged)?;
+            let size = match family { 4 => 4, 6 => 16, _ => return Err(CodeError::Damaged) };
+            let raw = payload.get(at + 1..at + 1 + size + 2).ok_or(CodeError::Damaged)?;
+            at += 1 + size + 2;
+            let ip = if family == 4 {
+                IpAddr::V4(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]))
+            } else {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&raw[..16]);
+                IpAddr::V6(Ipv6Addr::from(octets))
+            };
+            let port = u16::from_be_bytes([raw[size], raw[size + 1]]);
+            if port != 0 && (is_public_ip(ip) || is_private_ip(ip)) && !ip.is_loopback() {
+                endpoints.push(SocketAddr::new(ip, port));
             }
         }
+        if payload.len() < at + 1 { return Err(CodeError::Damaged); }
         let name_len = payload[at] as usize;
         at += 1;
         if name_len > MAX_NAME_BYTES || payload.len() != at + name_len { return Err(CodeError::Damaged); }
@@ -210,6 +220,8 @@ pub struct NetworkReport {
     pub kind: NatKind,
     /// An address reached through a port forwarded with UPnP, if the router allowed it.
     pub forwarded: Option<SocketAddr>,
+    /// Our public IPv6 address, if this computer has one. There is no NAT to get through.
+    pub ipv6: Option<Ipv6Addr>,
     pub upnp_note: String,
 }
 
@@ -354,10 +366,21 @@ pub fn keep_mapping_alive(transport: &Transport) {
     }
 }
 
+/// The IPv6 address this computer uses towards the internet, if it has a public one.
+/// Connecting a UDP socket sends nothing: it only makes the system choose the source address.
+fn public_ipv6() -> Option<Ipv6Addr> {
+    let socket = UdpSocket::bind("[::]:0").ok()?;
+    socket.connect("[2001:4860:4860::8888]:53").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V6(ip) if is_public_ip(IpAddr::V6(ip)) => Some(ip),
+        _ => None,
+    }
+}
+
 /// Everything we can learn about our connection to the internet. Takes a few seconds.
 pub fn inspect(transport: &Transport) -> NetworkReport {
     let (public, kind) = probe_stun(transport);
-    let mut report = NetworkReport { public, kind, ..Default::default() };
+    let mut report = NetworkReport { public, kind, ipv6: transport.has_ipv6().then(public_ipv6).flatten(), ..Default::default() };
     let port = transport.local_port();
     match forward_port(port) {
         Ok(ip) => {
@@ -373,6 +396,8 @@ pub fn inspect(transport: &Transport) -> NetworkReport {
 /// Builds our invitation code from what `inspect` found plus our local addresses.
 pub fn make_code(id: u64, name: &str, report: &NetworkReport, local_ips: &[Ipv4Addr], port: u16) -> InviteCode {
     let mut endpoints: Vec<SocketAddr> = Vec::new();
+    // IPv6 first: no router in the way, so it is the most reliable address we have.
+    if let Some(ip) = report.ipv6 { endpoints.push(SocketAddr::new(IpAddr::V6(ip), port)); }
     // A forwarded port is stable and reachable even through strict routers: best first.
     if let Some(a) = report.forwarded { endpoints.push(a); }
     if report.kind != NatKind::Symmetric || endpoints.is_empty() {
@@ -393,7 +418,7 @@ mod tests {
         InviteCode {
             id: 0x0123_4567_89AB_CDEF,
             name: "Вадим".into(),
-            endpoints: vec!["93.184.216.34:51234".parse().unwrap(), "192.168.0.12:45888".parse().unwrap()],
+            endpoints: vec!["[2a00:1450:4001::5]:45888".parse().unwrap(), "93.184.216.34:51234".parse().unwrap(), "192.168.0.12:45888".parse().unwrap()],
         }
     }
 
@@ -438,6 +463,24 @@ mod tests {
         let decoded = InviteCode::decode(&code.encode()).unwrap();
         assert!(decoded.name.len() <= MAX_NAME_BYTES && !decoded.name.is_empty());
         assert!(code.name.starts_with(&decoded.name));
+    }
+
+    #[test]
+    fn ipv6_addresses_are_kept_and_unusable_ones_dropped() {
+        let code = InviteCode { id: 3, name: "v6".into(), endpoints: vec![
+            "[fe80::1]:45888".parse().unwrap(), "[::1]:45888".parse().unwrap(), "[ff02::1]:45888".parse().unwrap(),
+            "[2a00:1450:4001::5]:45888".parse().unwrap()] };
+        assert_eq!(InviteCode::decode(&code.encode()).unwrap().endpoints, vec!["[2a00:1450:4001::5]:45888".parse().unwrap()]);
+    }
+
+    #[test]
+    fn a_public_ipv6_address_comes_first_in_my_code() {
+        let v6: Ipv6Addr = "2a00:1450:4001::7".parse().unwrap();
+        let report = NetworkReport { public: Some("93.184.216.34:5000".parse().unwrap()), kind: NatKind::Friendly, ipv6: Some(v6), ..Default::default() };
+        let code = make_code(1, "me", &report, &[], 45888);
+        assert_eq!(code.endpoints[0], SocketAddr::new(IpAddr::V6(v6), 45888));
+        assert_eq!(code.endpoints.len(), 2);
+        assert_eq!(InviteCode::decode(&code.encode()).unwrap().endpoints, code.endpoints);
     }
 
     #[test]
@@ -504,7 +547,7 @@ mod tests {
         let public: SocketAddr = "93.184.216.34:51234".parse().unwrap();
         let forwarded: SocketAddr = "93.184.216.34:45888".parse().unwrap();
         let locals = [Ipv4Addr::new(192, 168, 0, 5), Ipv4Addr::new(26, 1, 2, 3), Ipv4Addr::new(8, 8, 8, 8)];
-        let friendly = NetworkReport { public: Some(public), kind: NatKind::Friendly, forwarded: Some(forwarded), upnp_note: String::new() };
+        let friendly = NetworkReport { public: Some(public), kind: NatKind::Friendly, forwarded: Some(forwarded), ipv6: None, upnp_note: String::new() };
         let code = make_code(7, "me", &friendly, &locals, 45888);
         assert_eq!(code.endpoints[0], forwarded);
         assert!(code.endpoints.contains(&public) && code.endpoints.contains(&"192.168.0.5:45888".parse().unwrap()));

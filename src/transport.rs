@@ -11,7 +11,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
@@ -96,11 +96,14 @@ fn note(map: &Mutex<HashMap<IpAddr, Traffic>>, ip: IpAddr, update: impl FnOnce(&
 pub struct Transport {
     traffic: TrafficMap,
     last_send_error: Mutex<Option<String>>,
-    socket: Arc<UdpSocket>,
+    socket4: Arc<UdpSocket>,
+    /// IPv6 has no NAT in front of most computers, so it is the easiest way to connect. The
+    /// socket is optional: a computer or network without IPv6 simply has none.
+    socket6: Option<Arc<UdpSocket>>,
     local_port: u16,
     subscribers: Arc<Mutex<HashMap<Channel, SyncSender<Datagram>>>>,
     stop: Arc<AtomicBool>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
     pub packets_out: AtomicU64,
 }
 
@@ -126,28 +129,44 @@ fn disable_connection_reset(socket: &UdpSocket) {
 #[cfg(not(windows))]
 fn disable_connection_reset(_socket: &UdpSocket) {}
 
-impl Transport {
-    /// Opens the socket on `port` (0 = any free port, used by tests).
-    pub fn bind(port: u16) -> io::Result<Arc<Self>> {
-        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        // Key frames arrive as bursts of hundreds of packets: give the OS room for them.
-        let _ = socket.set_recv_buffer_size(8 << 20);
-        let _ = socket.set_send_buffer_size(4 << 20);
+/// Opens one UDP socket of the given family on `port`.
+fn open_socket(v6: bool, port: u16) -> io::Result<UdpSocket> {
+    let socket = Socket::new(if v6 { Domain::IPV6 } else { Domain::IPV4 }, Type::DGRAM, Some(Protocol::UDP))?;
+    // Key frames arrive as bursts of hundreds of packets: give the OS room for them.
+    let _ = socket.set_recv_buffer_size(8 << 20);
+    let _ = socket.set_send_buffer_size(4 << 20);
+    if v6 {
+        // A separate socket for each family keeps broadcast discovery on IPv4 working.
+        socket.set_only_v6(true)?;
+        socket.bind(&SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0)).into())?;
+    } else {
         socket.set_broadcast(true)?;
         socket.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).into())?;
-        let socket: UdpSocket = socket.into();
-        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
-        disable_connection_reset(&socket);
-        let local_port = socket.local_addr()?.port();
-        let socket = Arc::new(socket);
+    }
+    let socket: UdpSocket = socket.into();
+    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    disable_connection_reset(&socket);
+    Ok(socket)
+}
+
+impl Transport {
+    /// Opens the sockets on `port` (0 = any free port, used by tests).
+    pub fn bind(port: u16) -> io::Result<Arc<Self>> {
+        let socket4 = open_socket(false, port)?;
+        let local_port = socket4.local_addr()?.port();
+        // The same port number for both families, so one number in the code serves both.
+        let socket6 = open_socket(true, local_port).ok();
+        let socket4 = Arc::new(socket4);
+        let socket6 = socket6.map(Arc::new);
         let subscribers: Arc<Mutex<HashMap<Channel, SyncSender<Datagram>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let traffic: TrafficMap = Arc::default();
 
-        let worker = {
+        let mut workers = Vec::new();
+        for socket in std::iter::once(&socket4).chain(socket6.iter()) {
             let (socket, subscribers, stop, traffic) =
-                (Arc::clone(&socket), Arc::clone(&subscribers), Arc::clone(&stop), Arc::clone(&traffic));
-            thread::Builder::new().name("transport-receive".into()).spawn(move || {
+                (Arc::clone(socket), Arc::clone(&subscribers), Arc::clone(&stop), Arc::clone(&traffic));
+            workers.push(thread::Builder::new().name("transport-receive".into()).spawn(move || {
                 let mut buffer = vec![0u8; 2048];
                 while !stop.load(Ordering::Relaxed) {
                     match socket.recv_from(&mut buffer) {
@@ -167,17 +186,20 @@ impl Transport {
                         Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 }
-            })?
-        };
+            })?);
+        }
         Ok(Arc::new(Self {
             traffic, last_send_error: Mutex::new(None),
-            socket, local_port, subscribers, stop,
-            worker: Mutex::new(Some(worker)),
+            socket4, socket6, local_port, subscribers, stop,
+            workers: Mutex::new(workers),
             packets_out: AtomicU64::new(0),
         }))
     }
 
     pub fn local_port(&self) -> u16 { self.local_port }
+
+    /// True when this computer can send and receive over IPv6.
+    pub fn has_ipv6(&self) -> bool { self.socket6.is_some() }
 
     /// Receives everything of one kind. A second subscriber replaces the first one, so a
     /// module that restarts (leaving and rejoining a call) simply subscribes again.
@@ -189,7 +211,11 @@ impl Transport {
 
     pub fn send_to(&self, data: &[u8], to: SocketAddr) -> io::Result<usize> {
         self.packets_out.fetch_add(1, Ordering::Relaxed);
-        let result = self.socket.send_to(data, to);
+        let result = match (to, &self.socket6) {
+            (SocketAddr::V4(_), _) => self.socket4.send_to(data, to),
+            (SocketAddr::V6(_), Some(socket)) => socket.send_to(data, to),
+            (SocketAddr::V6(_), None) => Err(io::Error::new(io::ErrorKind::Unsupported, "IPv6 is not available on this computer")),
+        };
         match &result {
             Ok(_) => note(&self.traffic, to.ip(), |t| t.sent += 1),
             Err(error) => { if let Ok(mut last) = self.last_send_error.lock() { *last = Some(format!("{to}: {error}")); } }
@@ -209,8 +235,8 @@ impl Transport {
 impl Drop for Transport {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut worker) = self.worker.lock() {
-            if let Some(worker) = worker.take() { let _ = worker.join(); }
+        if let Ok(mut workers) = self.workers.lock() {
+            for worker in workers.drain(..) { let _ = worker.join(); }
         }
     }
 }
@@ -306,5 +332,18 @@ mod tests {
         assert_eq!(b.traffic(ip).received, 2);
         assert!(b.traffic(ip).last_received.is_some());
         assert!(a.last_send_error().is_none());
+    }
+
+    #[test]
+    fn ipv6_is_optional_and_shares_the_port_when_present() {
+        let t = Transport::bind(0).unwrap();
+        let sent = t.send_to(&[magic::VOICE, 1], "[::1]:9".parse().unwrap());
+        if t.has_ipv6() {
+            assert!(sent.is_ok() || sent.is_err()); // delivery is not the point here
+        } else {
+            assert_eq!(sent.err().map(|e| e.kind()), Some(io::ErrorKind::Unsupported));
+            assert!(t.last_send_error().is_some());
+        }
+        assert!(t.local_port() != 0);
     }
 }

@@ -12,7 +12,7 @@ A Discord-style voice chat for friends, with no server. A native Windows app wri
 
 For three friends it is enough that one person exchanges codes with the other two; the app then introduces them to each other. If two friends do not find each other, they exchange codes too.
 
-It works with most home routers (UPnP is tried automatically). It does **not** work when a router uses a different public port for every connection (symmetric NAT, common on mobile internet and some providers); the app says so plainly and shows what was sent and received. There is no relay server, so media never passes through a third party. Friends on the same Wi-Fi are also found automatically.
+It works with most home routers (UPnP is tried automatically). It does **not** work when a router uses a different public port for every connection (symmetric NAT, common on mobile internet and some providers); the app says so plainly and shows what was sent and received. There is no relay server, so media never passes through a third party. Friends on the same Wi-Fi are also found automatically. If both computers have IPv6 (many providers and mobile networks do), the app uses it automatically: there is no NAT to get through, so it is the most reliable way. The connection dialog says whether your computer has IPv6.
 
 Everything (chat, voice, camera, screen) uses one UDP port, 45888. From the internet only friends whose code you pasted are accepted; everyone else is ignored. Codes contain your public IP address: share them only with friends.
 

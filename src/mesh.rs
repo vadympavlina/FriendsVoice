@@ -14,6 +14,9 @@ use std::{
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(9);
 const HELLO_INTERVAL: Duration = Duration::from_secs(2);
+/// For this long after a code is imported, Hello goes out every `PUNCH_INTERVAL`.
+const PUNCH_BURST: Duration = Duration::from_secs(25);
+const PUNCH_INTERVAL: Duration = Duration::from_millis(400);
 const GOSSIP_INTERVAL: Duration = Duration::from_secs(3);
 const POLL_TIME: Duration = Duration::from_millis(120);
 const MAX_CONTROL_BYTES: usize = 4096;
@@ -107,6 +110,16 @@ fn serialize(packet: &MeshPacket) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_CONTROL_BYTES).then_some(bytes)
 }
 
+/// A friend can answer from several addresses at once (a public one, one on the same
+/// network, an IPv6 one). Voice and video must go to only one of them, so a Hello from a
+/// second address of a friend we already hear from is not added as another person.
+/// If the first address goes silent it expires and the other one takes over.
+fn is_duplicate_address(peers: &HashMap<SocketAddr, ActivePeer>, id: u64, source: SocketAddr, now: Instant) -> bool {
+    !peers.contains_key(&source) && peers.iter().any(|(address, peer)| {
+        *address != source && peer.view.id == id && now.duration_since(peer.last_seen) < IDLE_TIMEOUT
+    })
+}
+
 fn send(transport: &Transport, policy: &AddressPolicy, packet: &MeshPacket, address: SocketAddr) {
     if !policy.allowed(address) { return; }
     if let Some(bytes) = serialize(packet) {
@@ -191,6 +204,9 @@ impl Mesh {
             let mut in_voice = false;
             let mut last_hello = Instant::now() - HELLO_INTERVAL;
             let mut last_gossip = Instant::now();
+            // Right after a code is imported, packets go out several times a second: the two
+            // routers open only if both sides send at about the same moment.
+            let mut punch_until = Instant::now();
             let mut next_seq = 1u64;
             let mut pending: HashMap<(SocketAddr, u64), PendingChat> = HashMap::new();
             let mut chat_seen: HashSet<(u64,u64)> = HashSet::new();
@@ -204,6 +220,7 @@ impl Mesh {
                         Command::Voice(joined) => { in_voice = joined; flush_hello = true; }
                         Command::AddPeer(address) => {
                             if policy.allowed(address) {
+                                punch_until = Instant::now() + PUNCH_BURST;
                                 seeds.insert(address);
                                 send(&transport, &policy, &MeshPacket::Hello { id, name: nickname.clone(), voice: in_voice, protocol: PROTOCOL_VERSION }, address);
                                 let _ = event_tx.send(MeshEvent::Notice(trf("Invitation sent to {address}", &[("address", &address.ip())])));
@@ -229,7 +246,8 @@ impl Mesh {
                 if flush_hello {
                     last_hello = Instant::now() - HELLO_INTERVAL;
                 }
-                if last_hello.elapsed() >= HELLO_INTERVAL {
+                let hello_interval = if Instant::now() < punch_until { PUNCH_INTERVAL } else { HELLO_INTERVAL };
+                if last_hello.elapsed() >= hello_interval {
                     let hello = MeshPacket::Hello { id, name: nickname.clone(), voice: in_voice, protocol: PROTOCOL_VERSION };
                     let destinations = broadcast_targets.iter().copied()
                         .chain(seeds.iter().copied())
@@ -265,6 +283,7 @@ impl Mesh {
                                 }
                                 if !policy.exact(source) { policy.trust_endpoint(source); }
                                 let now = Instant::now();
+                                if is_duplicate_address(&peers, remote_id, source, now) { continue; }
                                 let new = !peers.contains_key(&source);
                                 if new && peers.len() >= MAX_NODES - 1 { continue; }
                                 let changed = peers.get(&source)
@@ -500,5 +519,20 @@ mod tests {
         };
         assert!(knows(&b, c.id), "Bob must learn about Carol from Alice");
         assert!(knows(&c, b.id), "Carol must learn about Bob from Alice");
+    }
+
+    #[test]
+    fn a_second_address_of_the_same_friend_is_not_a_second_person() {
+        let now = Instant::now();
+        let first: SocketAddr = "203.0.113.7:45888".parse().unwrap();
+        let second: SocketAddr = "[2a00:1450:4001::5]:45888".parse().unwrap();
+        let mut peers = HashMap::new();
+        let view = |id: u64, address| PeerView { id, name: "Bob".into(), address, voice: true, protocol: PROTOCOL_VERSION };
+        peers.insert(first, ActivePeer { view: view(5, first), last_seen: now });
+        assert!(is_duplicate_address(&peers, 5, second, now), "same id, new address: duplicate");
+        assert!(!is_duplicate_address(&peers, 6, second, now), "another friend is not a duplicate");
+        assert!(!is_duplicate_address(&peers, 5, first, now), "the known address itself is fine");
+        // When the first address has been silent for too long the other one takes over.
+        assert!(!is_duplicate_address(&peers, 5, second, now + IDLE_TIMEOUT + Duration::from_secs(1)));
     }
 }

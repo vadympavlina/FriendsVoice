@@ -21,6 +21,25 @@ pub fn is_private_network(ip: Ipv4Addr) -> bool {
         || (o[0] == 100 && (64..=127).contains(&o[1]))
 }
 
+/// Private addresses of either family: IPv6 loopback and "unique local" addresses (fc00::/7,
+/// the IPv6 counterpart of 192.168.x.x).
+pub fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_private_network(ip),
+        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xFE00) == 0xFC00,
+    }
+}
+
+/// An address on the internet that a friend could be reached on. For IPv6 that is the
+/// global range 2000::/3 (link-local fe80:: addresses cannot be used without a network
+/// interface name, so they are left out).
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_unicast(ip),
+        IpAddr::V6(ip) => (ip.segments()[0] & 0xE000) == 0x2000,
+    }
+}
+
 /// A public address we could plausibly reach a friend on.
 pub fn is_public_unicast(ip: Ipv4Addr) -> bool {
     !(ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback()
@@ -53,11 +72,8 @@ impl AddressPolicy {
 
     /// Private networks and exactly the endpoints we trust: no further checks needed.
     pub fn exact(&self, address: SocketAddr) -> bool {
-        match address.ip() {
-            IpAddr::V4(ip) if self.lan_trusted && is_private_network(ip) => true,
-            IpAddr::V4(_) => self.endpoints.lock().map(|e| e.contains(&address)).unwrap_or(false),
-            IpAddr::V6(_) => false,
-        }
+        (self.lan_trusted && is_private_ip(address.ip()))
+            || self.endpoints.lock().map(|e| e.contains(&address)).unwrap_or(false)
     }
 
     /// May a packet from this address be looked at at all?
@@ -76,8 +92,8 @@ impl AddressPolicy {
         if let Ok(mut ids) = self.friend_ids.lock() { ids.insert(id); }
         for endpoint in endpoints {
             if let Ok(mut set) = self.endpoints.lock() { set.insert(*endpoint); }
-            if let (IpAddr::V4(ip), Ok(mut ips)) = (endpoint.ip(), self.friend_ips.lock()) {
-                if is_public_unicast(ip) { ips.insert(endpoint.ip()); }
+            if let Ok(mut ips) = self.friend_ips.lock() {
+                if is_public_ip(endpoint.ip()) { ips.insert(endpoint.ip()); }
             }
         }
     }
@@ -89,9 +105,9 @@ impl AddressPolicy {
 
     /// A friend we already trust introduced another endpoint. Returns whether it is usable.
     pub fn accept_introduced(&self, address: SocketAddr) -> bool {
-        let IpAddr::V4(ip) = address.ip() else { return false; };
-        if address.port() == 0 || !(is_private_network(ip) || is_public_unicast(ip)) { return false; }
-        if !(self.lan_trusted && is_private_network(ip)) {
+        let ip = address.ip();
+        if address.port() == 0 || !(is_private_ip(ip) || is_public_ip(ip)) { return false; }
+        if !(self.lan_trusted && is_private_ip(ip)) {
             if let Ok(mut set) = self.endpoints.lock() { set.insert(address); }
         }
         true
@@ -114,7 +130,8 @@ mod tests {
         for bad in ["8.8.8.8:45888", "172.15.0.1:45888", "172.32.0.1:45888", "100.63.0.1:45888", "1.2.3.4:45888"] {
             assert!(!policy.allowed(addr(bad)), "{bad}");
         }
-        assert!(!policy.allowed(addr("[::1]:45888")));
+        assert!(policy.allowed(addr("[::1]:45888")) && policy.allowed(addr("[fd12:3456::7]:45888")), "IPv6 loopback and unique-local addresses are private");
+        assert!(!policy.allowed(addr("[2a00:1450::1]:45888")) && !policy.allowed(addr("[fe80::1]:45888")));
         assert!(!policy.allowed(addr("26.1.1.1:0")), "port 0 is never valid");
     }
 
@@ -143,7 +160,8 @@ mod tests {
         for bad in ["0.0.0.0:45888", "255.255.255.255:45888", "224.0.0.1:45888", "169.254.1.1:45888", "203.0.113.5:0", "127.0.0.2:0"] {
             assert!(!policy.accept_introduced(addr(bad)), "{bad}");
         }
-        assert!(!policy.accept_introduced(addr("[2001:db8::1]:45888")));
+        assert!(policy.accept_introduced(addr("[2a00:1450:4001::5]:45888")), "global IPv6 addresses can be introduced");
+        assert!(!policy.accept_introduced(addr("[fe80::1]:45888")) && !policy.accept_introduced(addr("[ff02::1]:45888")));
     }
 
     #[test]
@@ -151,5 +169,26 @@ mod tests {
         assert!(is_public_unicast("93.184.216.34".parse().unwrap()));
         assert!(!is_public_unicast("192.168.0.1".parse().unwrap()));
         assert!(!is_public_unicast("0.1.2.3".parse().unwrap()));
+    }
+
+    #[test]
+    fn an_ipv6_friend_from_a_code_is_trusted_like_an_ipv4_one() {
+        let policy = AddressPolicy::default();
+        let friend = addr("[2a00:1450:4001::5]:45888");
+        assert!(!policy.allowed(friend));
+        policy.trust_code(9, &[friend]);
+        assert!(policy.allowed(friend) && policy.exact(friend) && policy.id_expected(9));
+        assert!(policy.allowed(addr("[2a00:1450:4001::5]:50000")), "same address, other port: must still prove its id");
+        assert!(!policy.allowed(addr("[2a00:1450:4001::6]:45888")));
+    }
+
+    #[test]
+    fn address_classes_for_both_families() {
+        let ip = |t: &str| t.parse::<IpAddr>().unwrap();
+        assert!(is_public_ip(ip("2a00:1450::1")) && is_public_ip(ip("2001:4860:4860::8888")));
+        assert!(!is_public_ip(ip("fe80::1")) && !is_public_ip(ip("fd00::1")) && !is_public_ip(ip("::1")) && !is_public_ip(ip("ff02::1")));
+        assert!(is_private_ip(ip("fd00::1")) && is_private_ip(ip("fc12::9")) && is_private_ip(ip("::1")));
+        assert!(!is_private_ip(ip("2a00::1")) && !is_private_ip(ip("fe80::1")));
+        assert!(is_public_ip(ip("93.184.216.34")) && !is_public_ip(ip("192.168.0.1")));
     }
 }
